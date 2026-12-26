@@ -461,6 +461,8 @@ public:
     bool m_using_optimal_breaks;
     bool m_using_optimized_spacing;
     bool m_mark_greedy_fallback;
+    bool m_optimize_eligible_failed;
+    int m_diag_para_align_override;
     bool m_indent_first_line_done;
     int  m_indent_after_first_line;
     int  m_indent_current;
@@ -537,6 +539,8 @@ public:
         m_using_optimal_breaks = false;
         m_using_optimized_spacing = false;
         m_mark_greedy_fallback = false;
+        m_optimize_eligible_failed = false;
+        m_diag_para_align_override = 0;
         m_initial_letter_exclusion.active = false;
         m_initial_letter_exclusion.is_right = false;
         m_initial_letter_exclusion.x = 0;
@@ -5438,7 +5442,9 @@ public:
                     m_diag_line_ends_hyphenated = true;
             }
             emitLineDiagnostics( frmline, align, first, last,
-                    para->flags & LTEXT_FLAG_NEWLINE );
+                    m_diag_para_align_override
+                        ? m_diag_para_align_override
+                        : (para->flags & LTEXT_FLAG_NEWLINE) );
         }
         m_diag_line_index++;
 
@@ -5844,6 +5850,19 @@ public:
                             bool force_quality_fallback,
                             const std::vector<bool> * hyphenation,
                             long long * result_cost = NULL) {
+        const char * dev_env = getenv("CR3_KP_MAX_DEV_WEIGHT");
+        double dev_weight = dev_env ? atof(dev_env) : 50000.0;
+        const char * grad_env = getenv("CR3_KP_GRAD_SCALE");
+        double grad_scale = grad_env ? atof(grad_env) : 1.0;
+        const char * grad_mode_env = getenv("CR3_KP_GRAD_MODE");
+        int grad_mode = grad_mode_env ? atoi(grad_mode_env) : 2; // 1 linear, 2 quadratic
+        const int CLASS_MIN = -10;
+        const int CLASS_MAX = 15;
+        const int CLASS_COUNT = CLASS_MAX - CLASS_MIN + 1;
+        const char * max_dev_px_env = getenv("CR3_KP_MAX_DEV_PX");
+        double max_dev_px = max_dev_px_env ? atof(max_dev_px_env) : 2.0;
+        const char * max_adj_px_env = getenv("CR3_KP_MAX_ADJ_PX");
+        double max_adj_px = max_adj_px_env ? atof(max_adj_px_env) : 2.0;
         std::vector<OptimalBreakCandidate> candidates;
         candidates.reserve(m_length / 2 + 8);
         for ( int i=0; i<m_length; i++ ) {
@@ -5934,14 +5953,13 @@ public:
         };
 
         const long long INF = std::numeric_limits<long long>::max() / 8;
-        size_t state_count = candidates.size() * 4;
+        size_t state_count = candidates.size() * CLASS_COUNT;
         std::vector<long long> cost(state_count, INF);
         std::vector<int> previous_candidate(state_count, -2);
         std::vector<int> previous_fitness(state_count, -1);
         std::vector<int> last_tracking_basis_points(state_count, 0);
-        const int NO_WORD_SPACE_GUIDE = std::numeric_limits<int>::max();
-        std::vector<int> last_word_space_basis_points(
-                state_count, NO_WORD_SPACE_GUIDE);
+        std::vector<int> last_lsar_milli(state_count, 0);
+        std::vector<int> last_space_dev_mp(state_count, 0);
         std::vector<int> last_ink_density_basis_points(state_count, 0);
         std::vector<int> last_common_space_width(state_count, 0);
         std::vector<std::vector<int> > last_gap_centers(state_count);
@@ -6092,16 +6110,25 @@ public:
                         !allow_emergency_stretch )
                     continue;
 
+                // LSAR: signed fraction of allowed shrink (-) or stretch (+)
+                // consumed by this line (Verna, DocEng 2025). Badness and
+                // fitness follow the TeX/Knuth-Plass definition.
+                int shrink_total = natural_space_total *
+                        m_pbuffer->justify_space_shrink_percent / 100;
+                int stretch_total = natural_space_total *
+                        m_pbuffer->justify_space_stretch_percent / 100;
+                double lsar = 0.0;
+                if ( diff < 0 )
+                    lsar = shrink_total > 0
+                            ? (double)diff / (double)shrink_total : -2.0;
+                else
+                    lsar = stretch_total > 0
+                            ? (double)diff / (double)stretch_total : 2.0;
                 int badness;
                 if ( ragged_final && diff >= 0 ) {
                     badness = 0;
                 }
                 else if ( diff > maximum_adjustment ) {
-                    // The final Knuth-only recovery pass must not fall back
-                    // to Greedy merely because the configured quality limits
-                    // leave no complete paragraph path. Let word spaces take
-                    // any remaining positive width, while still preserving
-                    // the hard negative-tracking/overfull-line constraints.
                     int emergency = force_quality_fallback
                             ? target_width
                             : target_width *
@@ -6111,24 +6138,34 @@ public:
                         continue;
                     capacity = std::max(capacity,
                             maximum_adjustment + emergency);
-                    badness = optimalLineBadnessForSpace(
-                            diff, natural_space_total, capacity);
+                    double ar = std::fabs(lsar);
+                    badness = (int)(100.0 * ar * ar * ar + 0.5);
+                    if ( badness > 10000 ) badness = 10000;
                 }
                 else {
-                    badness = optimalLineBadnessForSpace(
-                            diff, natural_space_total, capacity);
+                    double ar = std::fabs(lsar);
+                    badness = (int)(100.0 * ar * ar * ar + 0.5);
+                    if ( badness > 10000 ) badness = 10000;
                 }
-                int fitness = ragged_final && diff >= 0
-                        ? 1 : optimalLineFitnessForSpace(
-                                diff, natural_space_total);
+                int raw_fitness_class = (int)std::floor(10.0 * lsar + 0.5);
+                int fitness_class = std::max(CLASS_MIN,
+                        std::min(CLASS_MAX, raw_fitness_class));
+                int fitness = fitness_class - CLASS_MIN;
+                int lsar_milli = (int)(lsar * 1000.0 +
+                        (lsar >= 0 ? 0.5 : -0.5));
                 if ( !force_quality_fallback && !ragged_final &&
                         badness > tolerance )
+                    continue;
+                int space_dev_mp = space_count > 0
+                        ? (int)((long long)diff * 1000 / space_count) : 0;
+                if ( !ragged_final && !force_quality_fallback &&
+                        max_dev_px > 0 &&
+                        std::abs(space_dev_mp) > (int)(max_dev_px * 1000) )
                     continue;
                 // Model the renderer's exact ordering: first choose one
                 // absolute word-space width, then put the integer remainder
                 // into line-wide microtracking.
                 int tracking_basis_points = 0;
-                int word_space_basis_points = NO_WORD_SPACE_GUIDE;
                 int final_common_space_width = 0;
                 int final_tracking_adjustment = 0;
                 if ( !ragged_final && natural_width > 0 ) {
@@ -6142,16 +6179,6 @@ public:
                         space_adjustment = diff;
                         final_common_space_width =
                                 (natural_space_total + diff) / space_count;
-                        long long scaled =
-                                (long long)space_adjustment * 10000;
-                        if ( scaled >= 0 )
-                            word_space_basis_points =
-                                    (int)((scaled + natural_space_total / 2) /
-                                          natural_space_total);
-                        else
-                            word_space_basis_points =
-                                    (int)((scaled - natural_space_total / 2) /
-                                          natural_space_total);
                     }
                     else {
                         tracking_adjustment = diff;
@@ -6192,6 +6219,10 @@ public:
                             emergency_excess / std::max(1, total_stretch);
                     line_cost += concentration * concentration;
                 }
+                if ( !ragged_final && natural_space_total > 0 && dev_weight > 0 ) {
+                    // Explicit max-line-deviation penalty on |LSAR|^2.
+                    line_cost += (long long)(dev_weight * lsar * lsar + 0.5);
+                }
                 if ( ragged_final ) {
                     int preferred = target_width *
                             m_pbuffer->justify_last_line_min_percent / 100;
@@ -6219,20 +6250,16 @@ public:
                 std::vector<int> line_gap_centers;
                 bool line_gap_centers_ready = false;
                 int prior_first = 0;
-                int prior_last = previous < 0 ? 1 : 4;
+                int prior_last = previous < 0 ? 1 : CLASS_COUNT;
                 for ( int prior_fitness=prior_first;
                         prior_fitness<prior_last; prior_fitness++ ) {
                     long long prior_cost = previous < 0
-                            ? 0 : cost[previous*4 + prior_fitness];
+                            ? 0 : cost[previous*CLASS_COUNT + prior_fitness];
                     if ( prior_cost == INF )
                         continue;
-                    // The first line has a structurally different measure
-                    // when indented, so do not force its tracking to match the
-                    // full-width second line. Smoothness still applies from
-                    // the second line onward.
                     bool previous_is_first_line = previous >= 0 &&
                             previous_candidate[
-                                previous*4 + prior_fitness] < 0;
+                                previous*CLASS_COUNT + prior_fitness] < 0;
                     if ( !force_quality_fallback && emergency_excess == 0 &&
                             previous >= 0 &&
                             !previous_is_first_line &&
@@ -6240,29 +6267,40 @@ public:
                             m_pbuffer->justify_tracking_delta_max_bp > 0 &&
                             std::abs(tracking_basis_points -
                                 last_tracking_basis_points[
-                                    previous*4 + prior_fitness]) >
+                                    previous*CLASS_COUNT + prior_fitness]) >
                                 m_pbuffer->justify_tracking_delta_max_bp )
                         continue;
                     long long total = prior_cost + line_cost;
                     if ( previous >= 0 ) {
-                        size_t prior_state = previous*4 + prior_fitness;
-                        int previous_word_space_basis_points =
-                                last_word_space_basis_points[prior_state];
-                        if ( !ragged_final &&
-                                word_space_basis_points != NO_WORD_SPACE_GUIDE &&
-                                previous_word_space_basis_points !=
-                                    NO_WORD_SPACE_GUIDE ) {
-                            long long delta = std::abs(
-                                    word_space_basis_points -
-                                    previous_word_space_basis_points);
-                            delta = std::min((long long)5000, delta);
-                            total += (long long)
-                                    m_pbuffer->justify_adjacent_demerits *
-                                    delta * delta / 10000000;
+                        size_t prior_state = previous*CLASS_COUNT + prior_fitness;
+                        if ( !force_quality_fallback && !ragged_final &&
+                                max_adj_px > 0 &&
+                                std::abs(space_dev_mp -
+                                    last_space_dev_mp[prior_state]) >
+                                    (int)(max_adj_px * 1000) )
+                            continue;
+                        // Verna gradual adjacent demerits on LSAR class
+                        // differences (10% LSAR slices, quadratic/linear).
+                        int previous_class = prior_fitness + CLASS_MIN;
+                        int class_delta = std::abs(raw_fitness_class -
+                                previous_class);
+                        if ( class_delta > 0 ) {
+                            double ad = (double)m_pbuffer->justify_adjacent_demerits *
+                                    grad_scale;
+                            double d = 0.0;
+                            bool very_loose = raw_fitness_class > 10 ||
+                                    previous_class > 10;
+                            if ( grad_mode == 1 )
+                                d = ad * class_delta /
+                                        (very_loose ? 5.0 : 10.0);
+                            else
+                                d = ad * class_delta * class_delta /
+                                        (very_loose ? 25.0 : 100.0);
+                            if ( d > ad )
+                                d = ad;
+                            total += (long long)(d + 0.5);
                         }
-                        if ( std::abs(fitness - prior_fitness) > 1 )
-                            total += m_pbuffer->justify_adjacent_demerits;
-                        size_t state = current*4 + fitness;
+                        size_t state = current*CLASS_COUNT + fitness;
                         // Texture penalties are non-negative. If the TeX and
                         // previously accumulated texture cost has already
                         // lost this state, river geometry cannot rescue it;
@@ -6302,15 +6340,15 @@ public:
                                     TEXTURE_SEARCH_DIVISOR;
                         }
                     }
-                    size_t state = current*4 + fitness;
+                    size_t state = current*CLASS_COUNT + fitness;
                     if ( total < cost[state] ) {
                         cost[state] = total;
                         previous_candidate[state] = previous;
                         previous_fitness[state] = previous < 0 ? -1 : prior_fitness;
                         last_tracking_basis_points[state] =
                                 tracking_basis_points;
-                        last_word_space_basis_points[state] =
-                                word_space_basis_points;
+                        last_lsar_milli[state] = lsar_milli;
+                        last_space_dev_mp[state] = space_dev_mp;
                         last_ink_density_basis_points[state] =
                                 line_texture.ink_density_basis_points;
                         last_common_space_width[state] =
@@ -6337,8 +6375,8 @@ public:
         int final_candidate = (int)candidates.size() - 1;
         int final_fitness = -1;
         long long final_cost = INF;
-        for ( int fitness=0; fitness<4; fitness++ ) {
-            size_t state = final_candidate*4 + fitness;
+        for ( int fitness=0; fitness<CLASS_COUNT; fitness++ ) {
+            size_t state = final_candidate*CLASS_COUNT + fitness;
             long long value = cost[state];
             if ( value < final_cost ) {
                 final_cost = value;
@@ -6356,7 +6394,7 @@ public:
         while ( current >= 0 ) {
             result.push_back(OptimalLineBreak(candidates[current].pos,
                                               candidates[current].hyphenated));
-            size_t state = current*4 + fitness;
+            size_t state = current*CLASS_COUNT + fitness;
             int next_current = previous_candidate[state];
             int next_fitness = previous_fitness[state];
             current = next_current;
@@ -6371,6 +6409,7 @@ public:
         if ( m_pbuffer->line_breaking_mode != 1 ||
                 !canOptimizeParagraph(para, preFormattedOnly) )
             return false;
+        m_optimize_eligible_failed = true;
         std::vector<OptimalLineBreak> breaks;
         std::vector<OptimalLineBreak> unhyphenated_breaks;
         std::vector<OptimalLineBreak> hyphenated_breaks;
@@ -6433,7 +6472,10 @@ public:
         }
         m_using_optimal_breaks = false;
         m_using_optimized_spacing = false;
-        return pos >= m_length;
+        bool success = pos >= m_length;
+        if ( success )
+            m_optimize_eligible_failed = false;
+        return success;
     }
 
     /// Split paragraph into lines
@@ -6441,6 +6483,8 @@ public:
     {
         TR("processParagraph(%d, %d)", start, end);
         m_mark_greedy_fallback = false;
+        m_optimize_eligible_failed = false;
+        m_diag_para_align_override = 0;
         static int diag_para_counter = 0;
         m_diag_current_para = diag_para_counter++;
         m_diag_line_index = 0;
@@ -6477,6 +6521,13 @@ public:
 
         if ( tryOptimizedParagraph(para, preFormattedOnly, isLastPara) )
             return;
+        bool left_align_fallback = m_optimize_eligible_failed;
+        lUInt32 saved_para_flags = 0;
+        if ( left_align_fallback ) {
+            saved_para_flags = para->flags;
+            m_diag_para_align_override = para->flags & LTEXT_FLAG_NEWLINE;
+            para->flags = (para->flags & ~LTEXT_FLAG_NEWLINE) | LTEXT_ALIGN_LEFT;
+        }
 
         // Mark only paragraphs that were intended for optimized justified
         // breaking but had to use the legacy greedy formatter (unsupported
@@ -7199,6 +7250,8 @@ public:
             }
         }
         m_using_optimized_spacing = false;
+        if ( left_align_fallback )
+            para->flags = saved_para_flags;
     }
 
     void processEmbeddedBlock( int idx )
