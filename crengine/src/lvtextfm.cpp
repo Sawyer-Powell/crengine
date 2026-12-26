@@ -6322,7 +6322,7 @@ public:
                     long long best = INF;
                     int bestPred = -1;
                     if ( e.prev_idx < 0 ) {
-                        best = e.base_cost;
+                        best = 0;
                     }
                     else {
                         for ( size_t pk=0; pk<incoming[e.prev_idx].size(); pk++ ) {
