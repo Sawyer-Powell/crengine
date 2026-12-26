@@ -58,7 +58,8 @@ struct CreKPParagraphTimer {
         double d = cre_kp_now_us() - start;
         g_cre_kp_para_calls++;
         g_cre_kp_para_total_us += d;
-        g_cre_kp_para_times_us.push_back(d);
+        if ( g_cre_kp_para_times_us.size() < 100000 )
+            g_cre_kp_para_times_us.push_back(d);
     }
 };
 extern "C" void creKPStatsReset() {
@@ -79,26 +80,96 @@ extern "C" void creKPStatsSnapshot(double * out) {
     out[5] = n ? v[n/2] : 0.0;
     out[6] = (double)n;
 }
-static int cre_kp_min_space_floor_percent() {
-    const char * rs = getenv("CR3_KP_MIN_SPACE_RATIO");
-    const char * ps = getenv("CR3_KP_MIN_SPACE_PERCENT");
-    double pct = 80.0; // default 0.80 floor; configurable
-    if ( rs && *rs ) {
-        double v = atof(rs);
-        pct = (v <= 1.0) ? v * 100.0 : v;
+struct CreKPGlyphEnvConfig {
+    bool expansion_env;
+    std::vector<int> levels;
+    int line_penalty;
+    int adj_penalty;
+    double dev_weight;
+    double steep_weight;
+    double adj_steep_weight;
+    bool floor_env_set;
+    int floor_pct;
+    CreKPGlyphEnvConfig() {
+        const char * exp_env = getenv("CR3_KP_GLYPH_EXPANSION");
+        expansion_env = exp_env && atoi(exp_env) != 0;
+        const char * lv_env = getenv("CR3_KP_GLYPH_LEVELS");
+        const char * lv_str = (lv_env && *lv_env) ? lv_env : "-25,0,25";
+        const char * p = lv_str;
+        while ( *p ) {
+            while ( *p == ',' || *p == ' ' || *p == '\t' ) p++;
+            if ( !*p ) break;
+            char * endp = NULL;
+            long v = strtol(p, &endp, 10);
+            if ( endp == p ) break;
+            if ( v >= -100 && v <= 100 ) levels.push_back((int)v);
+            p = endp;
+            while ( *p && *p != ',' ) p++;
+        }
+        levels.push_back(0);
+        std::sort(levels.begin(), levels.end());
+        levels.erase(std::unique(levels.begin(), levels.end()), levels.end());
+        if ( levels.size() <= 1 ) expansion_env = false;
+        const char * glp_env = getenv("CR3_KP_GLYPH_LINE_PENALTY");
+        line_penalty = glp_env ? atoi(glp_env) : 50;
+        const char * gap_env = getenv("CR3_KP_GLYPH_ADJ_PENALTY");
+        adj_penalty = gap_env ? atoi(gap_env) : 2000;
+        const char * dev_env = getenv("CR3_KP_MAX_DEV_WEIGHT");
+        dev_weight = dev_env ? atof(dev_env) : 150000.0;
+        const char * steep_env = getenv("CR3_KP_STEEP_WEIGHT");
+        steep_weight = steep_env ? atof(steep_env) : 60000.0;
+        const char * adjsteep_env = getenv("CR3_KP_ADJ_STEEP_WEIGHT");
+        adj_steep_weight = adjsteep_env ? atof(adjsteep_env) : 300000.0;
+        floor_env_set = false;
+        floor_pct = 80;
+        const char * rs = getenv("CR3_KP_MIN_SPACE_RATIO");
+        const char * ps = getenv("CR3_KP_MIN_SPACE_PERCENT");
+        if ( rs && *rs ) {
+            double v = atof(rs);
+            floor_pct = (int)(((v <= 1.0) ? v * 100.0 : v) + 0.5);
+            floor_env_set = true;
+        }
+        else if ( ps && *ps ) {
+            floor_pct = (int)(atof(ps) + 0.5);
+            floor_env_set = true;
+        }
+        if ( floor_pct < 5 ) floor_pct = 5;
+        if ( floor_pct > 100 ) floor_pct = 100;
     }
-    else if ( ps && *ps ) {
-        pct = atof(ps);
-    }
-    if ( pct < 5.0 ) pct = 5.0;
-    if ( pct > 100.0 ) pct = 100.0;
-    return (int)(pct + 0.5);
+};
+static const CreKPGlyphEnvConfig & cre_kp_glyph_config() {
+    static CreKPGlyphEnvConfig cfg;
+    return cfg;
+}
+static int cre_kp_min_space_floor_percent(const formatted_text_fragment_t * pb) {
+    const CreKPGlyphEnvConfig & cfg = cre_kp_glyph_config();
+    if ( cfg.floor_env_set ) return cfg.floor_pct;
+    if ( pb && pb->justify_min_space_floor_percent > 0 )
+        return pb->justify_min_space_floor_percent;
+    return 80;
+}
+static int cre_kp_min_space_floor_emergency_percent(const formatted_text_fragment_t * pb) {
+    if ( pb && pb->justify_min_space_floor_emergency_percent > 0 )
+        return pb->justify_min_space_floor_emergency_percent;
+    return 70;
 }
 static int cre_kp_space_floor_width(int natural_width, int floor_percent) {
     int w = (natural_width * floor_percent + 99) / 100; // ceil
     return std::max(1, w);
 }
-
+static long long cre_kp_eps_transition_cost(int prev_eps, int eps, int line_penalty, int adj_penalty) {
+    long long c = (long long)line_penalty * std::abs(eps);
+    if ( prev_eps != 0 || eps != 0 ) {
+        int de = std::abs(eps - prev_eps);
+        if ( de > 0 ) {
+            long long adj = (long long)adj_penalty * de * de / 100;
+            c += adj;
+            if ( (prev_eps < 0 && eps > 0) || (prev_eps > 0 && eps < 0) )
+                c += 4 * adj; // strongly discourage direct -/+ flips
+        }
+    }
+    return c;
+}
 
 #define SPACE_WIDTH_SCALE_PERCENT 100
 #define MIN_SPACE_CONDENSING_PERCENT 50
@@ -261,6 +332,9 @@ formatted_text_fragment_t * lvtextAllocFormatter( lUInt16 width )
     pbuffer->justify_emergency_stretch_percent = DEF_JUSTIFY_EMERGENCY_STRETCH_PERCENT;
     pbuffer->justify_last_line_min_percent = DEF_JUSTIFY_LAST_LINE_MIN_PERCENT;
     pbuffer->justify_tracking_delta_max_bp = DEF_JUSTIFY_TRACKING_DELTA_MAX_BP;
+    pbuffer->justify_glyph_expansion_enabled = DEF_JUSTIFY_GLYPH_EXPANSION_ENABLED;
+    pbuffer->justify_min_space_floor_percent = DEF_JUSTIFY_MIN_SPACE_FLOOR_PERCENT;
+    pbuffer->justify_min_space_floor_emergency_percent = DEF_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT;
     pbuffer->cjk_width_scale_percent = CJK_WIDTH_SCALE_PERCENT; // 100% (keep original width)
 
     return pbuffer;
@@ -3038,7 +3112,7 @@ public:
             int optical_space_width = std::max(1,
                     target_space_width + after - before);
             int floor_width = cre_kp_space_floor_width(natural_space,
-                    cre_kp_min_space_floor_percent());
+                    cre_kp_min_space_floor_percent(m_pbuffer));
             if ( optical_space_width < floor_width )
                 optical_space_width = floor_width;
             int delta = optical_space_width - natural_space;
@@ -3056,15 +3130,18 @@ public:
     {
         int spaces = 0;
         int natural_total = 0;
-        int floor_total = 0;
-        int floor_pct = cre_kp_min_space_floor_percent();
+        int floor_total_normal = 0;
+        int floor_total_emergency = 0;
+        int floor_pct_normal = cre_kp_min_space_floor_percent(m_pbuffer);
+        int floor_pct_emergency = cre_kp_min_space_floor_emergency_percent(m_pbuffer);
         for ( int i=0; i<(int)frmline->word_count-1; i++ ) {
             formatted_word_t * word = &frmline->words[i];
             if ( word->flags & LTEXT_WORD_CAN_ADD_SPACE_AFTER ) {
                 spaces++;
                 int natural = getNaturalWordSpaceWidth(word);
                 natural_total += natural;
-                floor_total += cre_kp_space_floor_width(natural, floor_pct);
+                floor_total_normal += cre_kp_space_floor_width(natural, floor_pct_normal);
+                floor_total_emergency += cre_kp_space_floor_width(natural, floor_pct_emergency);
             }
         }
         if ( spaces == 0 )
@@ -3072,10 +3149,23 @@ public:
         int desired_total = natural_total + total_adjustment;
         if ( desired_total < spaces )
             desired_total = spaces;
-        if ( desired_total < floor_total )
-            desired_total = floor_total;
-        int base = desired_total / spaces;
-        int rem = desired_total - base * spaces;
+        // Two-tier hard floor: normal target, then emergency lower floor.
+        // Never raise spacing above the exact flush-right budget (no overflow).
+        int floor_pct = floor_pct_normal;
+        int floor_sum = floor_total_normal;
+        if ( desired_total < floor_sum ) {
+            floor_pct = floor_pct_emergency;
+            floor_sum = floor_total_emergency;
+        }
+        bool enforce_floor = true;
+        if ( desired_total < floor_sum ) {
+            floor_pct = 0; // even emergency floor cannot fit without overflow
+            floor_sum = spaces;
+            enforce_floor = false;
+        }
+        int extra_total = desired_total - floor_sum;
+        int base_extra = extra_total / spaces;
+        int rem = extra_total - base_extra * spaces;
         int idx = 0;
         int shift_x = 0;
         int total = 0;
@@ -3084,15 +3174,12 @@ public:
             word->x += shift_x;
             if ( i < (int)frmline->word_count - 1 &&
                     (word->flags & LTEXT_WORD_CAN_ADD_SPACE_AFTER) ) {
-                // Spread the sub-pixel remainder over word gaps as at most
-                // one extra pixel per gap instead of using letter tracking.
                 int before = idx * rem / spaces;
                 int after = (idx + 1) * rem / spaces;
                 int natural = getNaturalWordSpaceWidth(word);
-                int target_width = base + (after - before);
-                int floor_width = cre_kp_space_floor_width(natural, floor_pct);
-                if ( target_width < floor_width )
-                    target_width = floor_width;
+                int floor_width = enforce_floor
+                        ? cre_kp_space_floor_width(natural, floor_pct) : 1;
+                int target_width = floor_width + base_extra + (after - before);
                 int delta = target_width - natural;
                 word->width += delta;
                 word->min_width += delta;
@@ -3125,7 +3212,7 @@ public:
             int stretch = natural *
                     m_pbuffer->justify_space_stretch_percent / 100;
             int floor_width = cre_kp_space_floor_width(natural,
-                    cre_kp_min_space_floor_percent());
+                    cre_kp_min_space_floor_percent(m_pbuffer));
             min_common_space = std::max(min_common_space,
                     std::max(natural - shrink, floor_width));
             max_common_space = std::min(max_common_space,
@@ -3463,6 +3550,8 @@ public:
                               | (WORD_FLAGS_TO_FNT_FLAGS(prev_word->flags))
                               | (prev_word->flags & LTEXT_WORD_IS_FLEXIBLE_WIDTH_CJK ? LFNT_HINT_CJK_ALTERED_WIDTH : 0)
                               | ((prev_word->flags & LTEXT_WORD_IS_CJK && m_pbuffer->cjk_width_scale_percent != 100) ? LFNT_HINT_CJK_SCALED_WIDTH : 0);
+            if ( frmline->glyph_expansion != 0 )
+                drawFlags |= LFNT_HINT_GLYPH_EXPANSION;
             prev_font->DrawTextString(
                 &overBuf,
                 prev_word->x,
@@ -3477,7 +3566,8 @@ public:
                 prev_src->letter_spacing + prev_word->added_letter_spacing,
                 prev_word->width,
                 0,
-                ((prev_word->flags & LTEXT_WORD_IS_CJK && m_pbuffer->cjk_width_scale_percent != 100) ?  m_pbuffer->cjk_width_scale_percent : -1)
+                ((prev_word->flags & LTEXT_WORD_IS_CJK && m_pbuffer->cjk_width_scale_percent != 100) ?  m_pbuffer->cjk_width_scale_percent : -1),
+                (frmline->glyph_expansion != 0 ? (int)frmline->glyph_expansion : -1)
             );
             // Draw the word on the right
             overBuf.DrawingRight();
@@ -3485,6 +3575,8 @@ public:
                       | (WORD_FLAGS_TO_FNT_FLAGS(word->flags))
                       | (word->flags & LTEXT_WORD_IS_FLEXIBLE_WIDTH_CJK ? LFNT_HINT_CJK_ALTERED_WIDTH : 0)
                       | ((word->flags & LTEXT_WORD_IS_CJK && m_pbuffer->cjk_width_scale_percent != 100) ? LFNT_HINT_CJK_SCALED_WIDTH : 0);
+            if ( frmline->glyph_expansion != 0 )
+                drawFlags |= LFNT_HINT_GLYPH_EXPANSION;
             font->DrawTextString(
                 &overBuf,
                 word->x,
@@ -3499,7 +3591,8 @@ public:
                 src->letter_spacing + word->added_letter_spacing,
                 word->width,
                 0,
-                ((word->flags & LTEXT_WORD_IS_CJK && m_pbuffer->cjk_width_scale_percent != 100) ?  m_pbuffer->cjk_width_scale_percent : -1)
+                ((word->flags & LTEXT_WORD_IS_CJK && m_pbuffer->cjk_width_scale_percent != 100) ?  m_pbuffer->cjk_width_scale_percent : -1),
+                (frmline->glyph_expansion != 0 ? (int)frmline->glyph_expansion : -1)
             );
             // Get the distance
             int distance = overBuf.getDistance();
@@ -4358,6 +4451,9 @@ public:
         // Make out words, making a new one when some properties change
         int wstart = start;
         bool firstWord = true;
+        const int line_exp_scale = 1000 + m_optimized_line_expansion;
+        int line_exp_glyph_native = 0;
+        int line_exp_glyph_scaled = 0;
         bool lastWord = false;
         bool lastIsSpace = false;
         bool isSpace = false;
@@ -5179,6 +5275,44 @@ public:
                         }
                     }
 
+                    int glyph_native_space = 0;
+                    bool word_space_removed = lastWord && !preformatted;
+                    if ( !word_space_removed && i > wstart && (m_flags[i-1] & LCHAR_IS_SPACE) ) {
+                        if ( word->added_letter_spacing > 0 )
+                            glyph_native_space = word->added_letter_spacing;
+                        else {
+                            int last_ns = i - 1;
+                            while ( last_ns >= wstart && (m_flags[last_ns] & LCHAR_IS_SPACE) )
+                                last_ns--;
+                            int base = last_ns >= wstart ? m_widths[last_ns]
+                                    : (wstart > 0 ? m_widths[wstart-1] : 0);
+                            glyph_native_space = m_widths[i-1] - base;
+                            if ( glyph_native_space < 0 ) glyph_native_space = 0;
+                        }
+                    }
+                    if ( !m_diag_glyph_widths.empty() )
+                        m_diag_glyph_widths.back() = std::max(0, (int)word->width - glyph_native_space);
+                    if ( m_optimized_line_expansion != 0 &&
+                            !(srcline->flags & LTEXT_SRC_IS_OBJECT) &&
+                            !(word->flags & LTEXT_WORD_IS_CJK) &&
+                            !(word->flags & (LTEXT_WORD_IS_IMAGE|LTEXT_WORD_IS_INLINE_BOX|LTEXT_WORD_IS_PAD)) ) {
+                        int glyph_part = word->width - glyph_native_space;
+                        if ( glyph_part < 0 ) glyph_part = 0;
+                        int new_cum_native = line_exp_glyph_native + glyph_part;
+                        int new_cum_scaled = (int)(((long long)new_cum_native * line_exp_scale +
+                                (new_cum_native >= 0 ? 500 : -500)) / 1000);
+                        int scaled_glyph = new_cum_scaled - line_exp_glyph_scaled;
+                        int new_width = scaled_glyph + glyph_native_space;
+                        int shrink_cap = word->width - word->min_width;
+                        if ( shrink_cap < 0 ) shrink_cap = 0;
+                        word->width = new_width;
+                        word->min_width = std::max(0, new_width - shrink_cap);
+                        if ( !m_diag_glyph_widths.empty() )
+                            m_diag_glyph_widths.back() = scaled_glyph;
+                        line_exp_glyph_native = new_cum_native;
+                        line_exp_glyph_scaled = new_cum_scaled;
+                    }
+
                     if ( lastWord && (align == LTEXT_ALIGN_RIGHT || align == LTEXT_ALIGN_WIDTH) ) {
                         // Adjust line end if needed.
                         // If we need to adjust last word's last char, we need to put the delta
@@ -5205,11 +5339,8 @@ public:
                                 right_overflow = -rsb;
                         }
                         if ( fit_glyphs ) {
-                            // We don't want any part of the glyph to overflow in the right margin.
-                            // (We used to correct it only for italic fonts, where "J" or "f"
-                            // can have have huge negative overflow for their part above baseline
-                            // and so leak on the right. We were previously also correcting only
-                            // overflows and not underflows.)
+                            if ( m_optimized_line_expansion != 0 && right_overflow > 0 )
+                                right_overflow = (int)(((long long)right_overflow * line_exp_scale + 500) / 1000);
                             word->width += right_overflow;
                             frmline->width_overflow = 0;
                         }
@@ -5262,9 +5393,9 @@ public:
                             if ( shift_w - rsb > usable_right_overflow ) {
                                 shift_w = usable_right_overflow + rsb;
                             }
+                            if ( m_optimized_line_expansion != 0 && shift_w > 0 )
+                                shift_w = (int)(((long long)shift_w * line_exp_scale + 500) / 1000);
                             word->width -= shift_w;
-                            // This last word will overflow over frmline->width: remember it,
-                            // so we can include it in the drawing of native text selection.
                             frmline->width_overflow = shift_w;
                         }
                     }
@@ -5275,9 +5406,9 @@ public:
                     if ( fit_glyphs && !lastWord ) {
                         int rsb = font->getRightSideBearing(m_text[i-1]);
                         if ( rsb < 0 ) {
-                            // This may be added to shit word width if next
-                            // word is an image or an inline box
                             prev_word_overflow = -rsb;
+                            if ( m_optimized_line_expansion != 0 )
+                                prev_word_overflow = (int)(((long long)prev_word_overflow * line_exp_scale + 500) / 1000);
                         }
                     }
 
@@ -5439,46 +5570,6 @@ public:
                     }
                 }
 
-                if ( m_optimized_line_expansion != 0 &&
-                        !(srcline->flags & LTEXT_SRC_IS_OBJECT) &&
-                        !(word->flags & LTEXT_WORD_IS_CJK) &&
-                        !(word->flags & (LTEXT_WORD_IS_IMAGE|LTEXT_WORD_IS_INLINE_BOX|LTEXT_WORD_IS_PAD)) ) {
-                    // Expand glyph advances only; trailing word space stays
-                    // natural and is later absorbed by word-space justification.
-                    int native_space = 0;
-                    if ( word->flags & LTEXT_WORD_CAN_ADD_SPACE_AFTER ) {
-                        native_space = word->added_letter_spacing;
-                        if ( native_space <= 0 ) {
-                            int last_ns = i - 1;
-                            while ( last_ns >= wstart && (m_flags[last_ns] & LCHAR_IS_SPACE) )
-                                last_ns--;
-                            if ( last_ns < i - 1 ) {
-                                int base = last_ns >= wstart ? m_widths[last_ns]
-                                        : (wstart > 0 ? m_widths[wstart-1] : 0);
-                                native_space = m_widths[i-1] - base;
-                                if ( native_space < 0 ) native_space = 0;
-                            }
-                        }
-                    }
-                    int glyph_part = word->width - native_space;
-                    if ( glyph_part < 0 ) glyph_part = 0;
-                    int native_hyphen = 0;
-                    if ( word->flags & LTEXT_WORD_CAN_HYPH_BREAK_LINE_AFTER ) {
-                        LVFont * fnt = (LVFont *)srcline->t.font;
-                        if ( fnt ) native_hyphen = fnt->getHyphenWidth();
-                        if ( native_hyphen > glyph_part ) native_hyphen = glyph_part;
-                    }
-                    int base_glyph = glyph_part - native_hyphen;
-                    int scaled_glyph = (int)(((long long)base_glyph * (1000 + m_optimized_line_expansion) + 500) / 1000)
-                            + (int)(((long long)native_hyphen * (1000 + m_optimized_line_expansion) + 500) / 1000);
-                    int new_width = scaled_glyph + native_space;
-                    int shrink_cap = word->width - word->min_width;
-                    if ( shrink_cap < 0 ) shrink_cap = 0;
-                    word->width = new_width;
-                    word->min_width = std::max(0, new_width - shrink_cap);
-                    if ( !m_diag_glyph_widths.empty() )
-                        m_diag_glyph_widths.back() = scaled_glyph;
-                }
                 frmline->width += word->width;
                 firstWord = false;
 
@@ -5982,43 +6073,23 @@ public:
                             long long * result_cost = NULL,
                             int weight_profile = 0,
                             std::vector<int> * result_lsars = NULL,
-                            int * result_tail_milli = NULL) {
+                            int * result_tail_milli = NULL,
+                            int min_space_floor_override = -1) {
         (void)weight_profile; // retained in signature for diagnostics callers
         g_cre_kp_build_calls++;
-        const int min_space_floor_pct = cre_kp_min_space_floor_percent();
-        const char * exp_env = getenv("CR3_KP_GLYPH_EXPANSION");
-        bool want_glyph_expansion = exp_env && atoi(exp_env) != 0;
-        std::vector<int> glyph_levels;
-        if ( want_glyph_expansion ) {
-            const char * lv_env = getenv("CR3_KP_GLYPH_LEVELS");
-            const char * lv_str = (lv_env && *lv_env) ? lv_env
-                    : "-25,0,25";
-            const char * p = lv_str;
-            while ( *p ) {
-                while ( *p == ',' || *p == ' ' || *p == '\t' ) p++;
-                if ( !*p ) break;
-                char * endp = NULL;
-                long v = strtol(p, &endp, 10);
-                if ( endp == p ) break;
-                if ( v >= -100 && v <= 100 )
-                    glyph_levels.push_back((int)v);
-                p = endp;
-                while ( *p && *p != ',' ) p++;
-            }
-            glyph_levels.push_back(0);
-            std::sort(glyph_levels.begin(), glyph_levels.end());
-            glyph_levels.erase(std::unique(glyph_levels.begin(), glyph_levels.end()),
-                               glyph_levels.end());
-            if ( glyph_levels.size() <= 1 )
-                want_glyph_expansion = false;
-        }
-        else {
-            glyph_levels.push_back(0);
-        }
-        const char * glp_env = getenv("CR3_KP_GLYPH_LINE_PENALTY");
-        const int glyph_line_penalty = glp_env ? atoi(glp_env) : 50;
-        const char * gap_env = getenv("CR3_KP_GLYPH_ADJ_PENALTY");
-        const int glyph_adj_penalty = gap_env ? atoi(gap_env) : 2000;
+        const CreKPGlyphEnvConfig & glyph_cfg = cre_kp_glyph_config();
+        const int min_space_floor_pct = (min_space_floor_override > 0)
+                ? min_space_floor_override
+                : cre_kp_min_space_floor_percent(m_pbuffer);
+        const int glyph_line_penalty = glyph_cfg.line_penalty;
+        const int glyph_adj_penalty = glyph_cfg.adj_penalty;
+        const double dev_weight = glyph_cfg.dev_weight;
+        const double steep_weight = glyph_cfg.steep_weight;
+        const double adj_steep_weight = glyph_cfg.adj_steep_weight;
+        const std::vector<int> & glyph_levels = glyph_cfg.levels;
+        bool want_glyph_expansion = (glyph_cfg.expansion_env ||
+                m_pbuffer->justify_glyph_expansion_enabled != 0) &&
+                glyph_levels.size() > 1;
         const int max_neg_glyph_abs = want_glyph_expansion
                 ? std::max(0, -glyph_levels.front()) : 0;
         bool expansion_allowed = want_glyph_expansion &&
@@ -6043,9 +6114,14 @@ public:
                 }
                 if ( !(m_flags[i] & LCHAR_IS_OBJECT) ) {
                     src_text_fragment_t * src = m_srcs[i];
+                    if ( src && (src->flags & LTEXT_MATH_TRANSFORM) ) {
+                        expansion_allowed = false;
+                        break;
+                    }
                     if ( src && src->t.font ) {
                         LVFont * fnt = (LVFont *)src->t.font;
-                        if ( fnt && !fnt->supportsGlyphExpansion() ) {
+                        if ( fnt && (!fnt->supportsGlyphExpansion() ||
+                                     !fnt->hasPrimaryGlyph(c)) ) {
                             expansion_allowed = false;
                             break;
                         }
@@ -6053,12 +6129,6 @@ public:
                 }
             }
         }
-        const char * dev_env = getenv("CR3_KP_MAX_DEV_WEIGHT");
-        double dev_weight = dev_env ? atof(dev_env) : 150000.0;
-        const char * steep_env = getenv("CR3_KP_STEEP_WEIGHT");
-        double steep_weight = steep_env ? atof(steep_env) : 60000.0;
-        const char * adjsteep_env = getenv("CR3_KP_ADJ_STEEP_WEIGHT");
-        double adj_steep_weight = adjsteep_env ? atof(adjsteep_env) : 300000.0;
         bool dump_edges = false;
         {
             const char * df = getenv("CR3_KP_DUMP_FILE");
@@ -6100,6 +6170,8 @@ public:
 
         std::vector<int> space_count_prefix(m_length + 1, 0);
         std::vector<int> space_width_prefix(m_length + 1, 0);
+        std::vector<int> object_prefix(m_length + 1, 0);
+        std::vector<int> locked_prefix(m_length + 1, 0);
         int capacity_tree_size = 1;
         while ( capacity_tree_size < m_length )
             capacity_tree_size <<= 1;
@@ -6111,6 +6183,8 @@ public:
         for ( int i=0; i<m_length; i++ ) {
             space_count_prefix[i+1] = space_count_prefix[i];
             space_width_prefix[i+1] = space_width_prefix[i];
+            object_prefix[i+1] = object_prefix[i] + ((m_flags[i] & LCHAR_IS_OBJECT) ? 1 : 0);
+            locked_prefix[i+1] = locked_prefix[i] + ((m_flags[i] & LCHAR_LOCKED_SPACING) ? 1 : 0);
             if ( (m_flags[i] & LCHAR_IS_SPACE) &&
                     !(m_flags[i] & (LCHAR_LOCKED_SPACING|LCHAR_IS_COLLAPSED_SPACE)) &&
                     (i+1 >= m_length || !(m_flags[i+1] & LCHAR_IS_SPACE)) ) {
@@ -6208,8 +6282,11 @@ public:
                     if ( font )
                         natural_width += font->getHyphenWidth();
                 }
+                int raw_natural_width = natural_width;
                 natural_width -= getOptimalHangingWidth(
                         line_start, capacity_end - 1, cur.hyphenated);
+                int hanging_width = raw_natural_width - natural_width;
+                if ( hanging_width < 0 ) hanging_width = 0;
 
                 bool first_line = previous < 0;
                 int target_width = regular_width -
@@ -6257,6 +6334,12 @@ public:
                         ? natural_width * m_pbuffer->justify_tracking_stretch_percent / 100 : 0;
                 int minimum_adjustment = minimum_space_adjustment - tracking_shrink;
                 int maximum_adjustment = maximum_space_adjustment + tracking_stretch;
+                // Guard the per-integer-gap floor against 1px cumulative
+                // rounding between DP whole-line and layout word widths.
+                if ( space_count > 0 && !ragged_final )
+                    minimum_adjustment += 2;
+                if ( !ragged_final && (m_flags[line_start] & LCHAR_IS_CLUSTER_TAIL) )
+                    minimum_adjustment += 12;
                 int total_stretch = std::max(0, maximum_adjustment);
                 int emergency_excess = 0;
                 if ( dump_edges ) {
@@ -6280,10 +6363,15 @@ public:
                     }
                     continue;
                 }
+                bool line_has_object = (object_prefix[capacity_end] - object_prefix[line_start]) > 0;
+                bool line_has_locked = (locked_prefix[capacity_end] - locked_prefix[line_start]) > 0;
+                bool line_expand_ok = expansion_allowed && !ragged_final && space_count > 0 &&
+                        !line_has_object && !line_has_locked;
+                int raw_glyph_sum = std::max(0, raw_natural_width - natural_space_total);
                 if ( !ragged_final && diff < minimum_adjustment ) {
-                    if ( expansion_allowed ) {
-                        int glyph_est = std::max(0, natural_width - natural_space_total);
-                        int max_increase = (int)((long long)glyph_est * max_neg_glyph_abs / 1000);
+                    if ( line_expand_ok && max_neg_glyph_abs > 0 ) {
+                        int max_increase = (int)((long long)(raw_glyph_sum + hanging_width) *
+                                max_neg_glyph_abs / 1000) + 2;
                         if ( diff + max_increase < minimum_adjustment ) {
                             if ( previous >= 0 ) {
                                 if ( first_indent >= following_indent )
@@ -6302,13 +6390,14 @@ public:
                         continue;
                     }
                 }
-                int glyph_sum = std::max(0, natural_width - natural_space_total);
-                int n_eps = (expansion_allowed && !ragged_final && space_count > 0)
-                        ? (int)glyph_levels.size() : 1;
+                int n_eps = line_expand_ok ? (int)glyph_levels.size() : 1;
                 for ( int ei=0; ei<n_eps; ei++ ) {
                     int eps_milli = (n_eps > 1) ? glyph_levels[ei] : 0;
-                    int glyph_delta = (int)(((long long)glyph_sum * eps_milli +
+                    int scaled_raw = (int)(((long long)raw_glyph_sum * (1000 + eps_milli) +
                             (eps_milli >= 0 ? 500 : -500)) / 1000);
+                    int scaled_hang = (int)(((long long)hanging_width * (1000 + eps_milli) +
+                            (eps_milli >= 0 ? 500 : -500)) / 1000);
+                    int glyph_delta = (scaled_raw - raw_glyph_sum) - (scaled_hang - hanging_width);
                     int diff_e = diff - glyph_delta;
                     int emergency_excess = 0;
                     if ( dump_edges ) {
@@ -6466,7 +6555,7 @@ public:
                         else {
                             const auto & sr = sortedReach[e.prev_idx];
                             for ( size_t si=0; si<sr.size(); si++ ) {
-                                if ( !ok || sr[si].lines < chosenLines ) {
+                                if ( !ok || sr[si].lines < chosenLines - 1 ) {
                                     ok = true;
                                     chosen = sr[si].id;
                                     chosenLines = sr[si].lines + 1;
@@ -6493,7 +6582,7 @@ public:
                                                 return re.z < v;
                                             }) - sr.begin();
                                     while ( first < sr.size() && sr[first].z <= hi ) {
-                                        if ( sr[first].lines < chosenLines || !ok ) {
+                                        if ( !ok || sr[first].lines < chosenLines - 1 ) {
                                             ok = true;
                                             chosen = sr[first].id;
                                             chosenLines = sr[first].lines + 1;
@@ -6580,6 +6669,9 @@ public:
                             if ( dp[pid] >= INF ) continue;
                             const KPEdge & p = edges[pid];
                             if ( !e.ragged ) {
+                                if ( (p.eps_milli < 0 && e.eps_milli > 0) ||
+                                     (p.eps_milli > 0 && e.eps_milli < 0) )
+                                    continue; // forbid direct -/+ reversal (shimmer)
                                 double dz = e.z - p.z;
                                 if ( std::fabs(dz) > A_limit + 1e-9 )
                                     continue;
@@ -6598,8 +6690,13 @@ public:
                                 if ( e.hyphenated && p.hyphenated )
                                     trans += m_pbuffer->justify_double_hyphen_demerits;
                                 int de = std::abs(e.eps_milli - p.eps_milli);
-                                if ( de > 0 && glyph_adj_penalty > 0 )
-                                    trans += (long long)glyph_adj_penalty * de * de / 100;
+                                if ( de > 0 && glyph_adj_penalty > 0 ) {
+                                    long long adj = (long long)glyph_adj_penalty * de * de / 100;
+                                    trans += adj;
+                                    if ( (p.eps_milli < 0 && e.eps_milli > 0) ||
+                                         (p.eps_milli > 0 && e.eps_milli < 0) )
+                                        trans += 4 * adj;
+                                }
                             }
                             else if ( p.hyphenated ) {
                                 trans += (long long)m_pbuffer->justify_final_hyphen_demerits * 5;
@@ -6650,7 +6747,7 @@ public:
         if ( reachGuard > 12 )
             return false;
         double loA = 0.0;
-        for ( int it=0; it<34; it++ ) {
+        for ( int it=0; it<14; it++ ) {
             double mid = 0.5 * (loA + hiA);
             if ( runReach(mid, 1e9, lineCap, NULL, NULL, NULL) )
                 hiA = mid;
@@ -6662,7 +6759,7 @@ public:
         {
             double hiZ = maxAbsZ + 1e-9;
             double loZ = 0.0;
-            for ( int it=0; it<34; it++ ) {
+            for ( int it=0; it<14; it++ ) {
                 double mid = 0.5 * (loZ + hiZ);
                 if ( runReach(minMaxAdj + 1e-6, mid, lineCap, NULL, NULL, NULL) )
                     hiZ = mid;
@@ -6690,13 +6787,14 @@ public:
                 if ( !e.ragged ) {
                     zs.push_back(e.z);
                     epsbar += std::abs(e.eps_milli) / 1000.0;
-                    epspen += (double)glyph_line_penalty * std::abs(e.eps_milli);
                     if ( have_prev_eps ) {
                         int de = std::abs(e.eps_milli - prev_eps);
-                        if ( de > 0 ) {
-                            epschanges++;
-                            epspen += (double)glyph_adj_penalty * de * de / 100.0;
-                        }
+                        if ( de > 0 ) epschanges++;
+                        epspen += (double)cre_kp_eps_transition_cost(prev_eps, e.eps_milli,
+                                glyph_line_penalty, glyph_adj_penalty);
+                    }
+                    else {
+                        epspen += (double)glyph_line_penalty * std::abs(e.eps_milli);
                     }
                     prev_eps = e.eps_milli;
                     have_prev_eps = true;
@@ -6707,7 +6805,8 @@ public:
             tailpen = 0.0;
             const KPEdge & last = edges[path.back()];
             if ( last.ragged ) {
-                int pref = last.target_width * m_pbuffer->justify_last_line_min_percent / 100;
+                int pref = last.target_width *
+                        std::max(50, m_pbuffer->justify_last_line_min_percent) / 100;
                 if ( pref > 0 && last.natural_width < pref )
                     tailpen = (double)(pref - last.natural_width) / pref;
             }
@@ -6747,24 +6846,39 @@ public:
                 win3 = hi - lo;
             }
         };
+        auto pathHasDirectFlip = [&](const std::vector<int> & path) {
+            int prev = 0;
+            for ( size_t i=0; i<path.size(); i++ ) {
+                const KPEdge & e = edges[path[i]];
+                if ( e.ragged ) continue;
+                if ( prev != 0 && e.eps_milli != 0 &&
+                        ((prev < 0) != (e.eps_milli < 0)) )
+                    return true;
+                if ( e.eps_milli != 0 ) prev = e.eps_milli;
+            }
+            return false;
+        };
         std::vector<std::vector<int> > candidatesPaths;
         std::vector<int> pSmoothMinimax, pMinMaxAbs, pMinMaxAbsOnly;
-        candidatesPaths.push_back(pSmoothInf);
+        if ( !pathHasDirectFlip(pSmoothInf) )
+            candidatesPaths.push_back(pSmoothInf);
         if ( smoothDP(minMaxAdj + 1e-5, pSmoothMinimax, NULL) &&
-                (int)pSmoothMinimax.size() <= lineCap )
+                (int)pSmoothMinimax.size() <= lineCap &&
+                !pathHasDirectFlip(pSmoothMinimax) )
             candidatesPaths.push_back(pSmoothMinimax);
         {
             std::vector<int> p;
             int fid = -1;
             if ( runReach(minMaxAdj + 1e-5, minMaxAbs + 1e-7, lineCap, &p, NULL, &fid) ) {
                 pMinMaxAbs = pathFromPred(p, fid);
-                if ( (int)pMinMaxAbs.size() <= lineCap )
+                if ( (int)pMinMaxAbs.size() <= lineCap &&
+                        !pathHasDirectFlip(pMinMaxAbs) )
                     candidatesPaths.push_back(pMinMaxAbs);
             }
         }
         {
             double hiZ = maxAbsZ + 1e-9, loZ = 0.0;
-            for ( int it=0; it<34; it++ ) {
+            for ( int it=0; it<14; it++ ) {
                 double mid = 0.5 * (loZ + hiZ);
                 if ( runReach(1e9, mid, lineCap, NULL, NULL, NULL) )
                     hiZ = mid;
@@ -6775,12 +6889,15 @@ public:
             int fid = -1;
             if ( runReach(1e9, hiZ + 1e-7, lineCap, &p, NULL, &fid) ) {
                 pMinMaxAbsOnly = pathFromPred(p, fid);
-                if ( (int)pMinMaxAbsOnly.size() <= lineCap )
+                if ( (int)pMinMaxAbsOnly.size() <= lineCap &&
+                        !pathHasDirectFlip(pMinMaxAbsOnly) )
                     candidatesPaths.push_back(pMinMaxAbsOnly);
             }
         }
-        if ( candidatesPaths.empty() )
-            return false;
+        if ( candidatesPaths.empty() ) {
+            if ( pSmoothInf.empty() ) return false;
+            candidatesPaths.push_back(pSmoothInf);
+        }
         double baseMa,baseW3,baseDr,baseX,baseTail,baseArms,baseRms,baseOut;
         double baseEpsBar=0,baseEpsPen=0;
         int baseHyph=0,baseRun=0,baseEpsChg=0;
@@ -6844,7 +6961,7 @@ public:
                                  double & arms) {
         // Values are symmetric log-space-ratio milli units; ragged final 0 is excluded.
         int m = (int)lsars.size();
-        if ( m > 1 ) m--;
+        if ( m > 1 && lsars[m-1] == 0 ) m--;
         max_adj = win3 = drift = max_abs = arms = 0.0;
         if ( m <= 0 ) return;
         std::vector<double> v(m);
@@ -6876,21 +6993,44 @@ public:
     }
 
     static bool pathScoreBetter(const std::vector<int> & a, int a_tail,
+                                const std::vector<OptimalLineBreak> & a_breaks,
                                 const std::vector<int> & b, int b_tail,
+                                const std::vector<OptimalLineBreak> & b_breaks,
                                 int last_min_percent) {
         double a_ma,a_w,a_d,a_x,a_ar,b_ma,b_w,b_d,b_x,b_ar;
         computePathScore(a,a_ma,a_w,a_d,a_x,a_ar);
         computePathScore(b,b_ma,b_w,b_d,b_x,b_ar);
-        int pref = std::max(1, last_min_percent * 10);
+        const CreKPGlyphEnvConfig & cfg = cre_kp_glyph_config();
+        auto breaksMetrics = [&](const std::vector<OptimalLineBreak> & br,
+                                 double & epspen, int & hyph, int & flips) {
+            epspen = 0; hyph = 0; flips = 0;
+            int prev = 0; bool have_prev = false;
+            for ( size_t i=0; i<br.size(); i++ ) {
+                if ( i + 1 < br.size() && br[i].hyphenated ) hyph++;
+                int e = br[i].glyph_expansion;
+                if ( have_prev ) {
+                    if ( e != 0 && prev != 0 && ((e < 0) != (prev < 0)) ) flips++;
+                    epspen += (double)cre_kp_eps_transition_cost(prev, e,
+                            cfg.line_penalty, cfg.adj_penalty);
+                }
+                else epspen += (double)cfg.line_penalty * std::abs(e);
+                prev = e; have_prev = true;
+            }
+        };
+        double a_eps, b_eps; int a_hyph,a_flips,b_hyph,b_flips;
+        breaksMetrics(a_breaks,a_eps,a_hyph,a_flips);
+        breaksMetrics(b_breaks,b_eps,b_hyph,b_flips);
+        int pref = std::max(50, last_min_percent) * 10;
         double a_tail_pen = a_tail < pref ? (double)(pref - a_tail) / pref : 0.0;
         double b_tail_pen = b_tail < pref ? (double)(pref - b_tail) / pref : 0.0;
         const double eps = 1e-6;
-        // Symmetric minimax-first lexicographic order with window/drift/runt
-        // and ARMS ties; no separate heuristic weight-profile reruns needed.
         if ( std::fabs(a_ma-b_ma) > eps ) return a_ma < b_ma;
         if ( std::fabs(a_w-b_w) > eps ) return a_w < b_w;
         if ( std::fabs(a_d-b_d) > eps ) return a_d < b_d;
         if ( std::fabs(a_x-b_x) > eps ) return a_x < b_x;
+        if ( std::fabs(a_eps-b_eps) > eps ) return a_eps < b_eps;
+        if ( a_hyph != b_hyph ) return a_hyph < b_hyph;
+        if ( a_flips != b_flips ) return a_flips < b_flips;
         if ( std::fabs(a_tail_pen-b_tail_pen) > eps ) return a_tail_pen < b_tail_pen;
         return a_ar < b_ar;
     }
@@ -6909,10 +7049,13 @@ public:
         long long hyphenated_cost = 0;
         std::vector<int> unhyphenated_lsars, hyphenated_lsars, best_lsars;
         int unhyphenated_tail = 1000, hyphenated_tail = 1000, best_tail = 1000;
+        const int base_floor = cre_kp_min_space_floor_percent(m_pbuffer);
+        const int emergency_floor = cre_kp_min_space_floor_emergency_percent(m_pbuffer);
         bool have_unhyphenated = buildOptimalBreaks(para,
                 unhyphenated_breaks, false,
                 m_pbuffer->justify_pretolerance, false, false, NULL,
-                &unhyphenated_cost, 0, &unhyphenated_lsars, &unhyphenated_tail);
+                &unhyphenated_cost, 0, &unhyphenated_lsars, &unhyphenated_tail,
+                base_floor);
 
         // A merely acceptable unhyphenated solution must not prevent a calmer
         // discretionary-hyphen sequence from being considered. Build both
@@ -6925,13 +7068,14 @@ public:
         bool have_hyphenated = buildOptimalBreaks(para,
                 hyphenated_breaks, true,
                 m_pbuffer->justify_tolerance, false, false, &hyphenation,
-                &hyphenated_cost, 0, &hyphenated_lsars, &hyphenated_tail);
+                &hyphenated_cost, 0, &hyphenated_lsars, &hyphenated_tail,
+                base_floor);
         bool chosen_hyph = false, chosen_em = false;
         if ( have_unhyphenated || have_hyphenated ) {
             bool take_hyph = have_hyphenated &&
                     (!have_unhyphenated ||
-                     pathScoreBetter(hyphenated_lsars, hyphenated_tail,
-                                     unhyphenated_lsars, unhyphenated_tail,
+                     pathScoreBetter(hyphenated_lsars, hyphenated_tail, hyphenated_breaks,
+                                     unhyphenated_lsars, unhyphenated_tail, unhyphenated_breaks,
                                      m_pbuffer->justify_last_line_min_percent));
             if ( take_hyph ) {
                 breaks.swap(hyphenated_breaks);
@@ -6948,9 +7092,22 @@ public:
         else {
             std::vector<int> em_lsars;
             int em_tail = 1000;
-            if ( !buildOptimalBreaks(para, breaks, true,
+            bool have_em = buildOptimalBreaks(para, breaks, true,
                         m_pbuffer->justify_tolerance, true, false,
-                        &hyphenation, NULL, 0, &em_lsars, &em_tail) )
+                        &hyphenation, NULL, 0, &em_lsars, &em_tail, base_floor);
+            if ( !have_em && emergency_floor < base_floor ) {
+                breaks.clear();
+                have_em = buildOptimalBreaks(para, breaks, true,
+                        m_pbuffer->justify_tolerance, true, false,
+                        &hyphenation, NULL, 0, &em_lsars, &em_tail, emergency_floor);
+            }
+            if ( !have_em ) {
+                breaks.clear();
+                have_em = buildOptimalBreaks(para, breaks, true,
+                        m_pbuffer->justify_tolerance, true, true,
+                        &hyphenation, NULL, 0, &em_lsars, &em_tail, emergency_floor);
+            }
+            if ( !have_em )
                 return false;
             best_lsars = em_lsars;
             best_tail = em_tail;
@@ -8154,6 +8311,19 @@ void LFormattedText::setJustificationConfig(
     m_pbuffer->justify_emergency_stretch_percent = emergencyStretchPercent;
     m_pbuffer->justify_last_line_min_percent = lastLineMinPercent;
     m_pbuffer->justify_tracking_delta_max_bp = trackingDeltaMaxBp;
+}
+
+void LFormattedText::setGlyphExpansionEnabled(int enabled)
+{
+    m_pbuffer->justify_glyph_expansion_enabled = enabled ? 1 : 0;
+}
+
+void LFormattedText::setMinSpaceFloorPercents(int normalPercent, int emergencyPercent)
+{
+    if ( normalPercent > 0 && normalPercent <= 100 )
+        m_pbuffer->justify_min_space_floor_percent = normalPercent;
+    if ( emergencyPercent > 0 && emergencyPercent <= 100 )
+        m_pbuffer->justify_min_space_floor_emergency_percent = emergencyPercent;
 }
 
 void LFormattedText::setCJKWidthScalePercent(int cjkWidthScalePercent)

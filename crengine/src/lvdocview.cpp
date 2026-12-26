@@ -4947,6 +4947,10 @@ void LVDocView::createEmptyDocument() {
     m_doc->setUnusedSpaceThresholdPercent(m_props->getIntDef(PROP_FORMAT_UNUSED_SPACE_THRESHOLD_PERCENT, DEF_UNUSED_SPACE_THRESHOLD_PERCENT));
     m_doc->setMaxAddedLetterSpacingPercent(m_props->getIntDef(PROP_FORMAT_MAX_ADDED_LETTER_SPACING_PERCENT, DEF_MAX_ADDED_LETTER_SPACING_PERCENT));
     m_doc->setLineBreakingMode(m_props->getIntDef(PROP_FORMAT_LINE_BREAKING_MODE, DEF_LINE_BREAKING_MODE));
+    m_doc->setGlyphExpansionEnabled(m_props->getIntDef(PROP_FORMAT_JUSTIFY_GLYPH_EXPANSION_ENABLED, DEF_JUSTIFY_GLYPH_EXPANSION_ENABLED));
+    m_doc->setMinSpaceFloorPercents(
+            m_props->getIntDef(PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_PERCENT, DEF_JUSTIFY_MIN_SPACE_FLOOR_PERCENT),
+            m_props->getIntDef(PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT, DEF_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT));
     m_doc->setJustificationConfig(
             m_props->getIntDef(PROP_FORMAT_JUSTIFY_SPACE_SHRINK_PERCENT, DEF_JUSTIFY_SPACE_SHRINK_PERCENT),
             m_props->getIntDef(PROP_FORMAT_JUSTIFY_SPACE_STRETCH_PERCENT, DEF_JUSTIFY_SPACE_STRETCH_PERCENT),
@@ -6832,6 +6836,9 @@ void LVDocView::propsUpdateDefaults(CRPropRef props) {
         { PROP_FORMAT_JUSTIFY_EMERGENCY_STRETCH_PERCENT, DEF_JUSTIFY_EMERGENCY_STRETCH_PERCENT, 0, 100 },
         { PROP_FORMAT_JUSTIFY_LAST_LINE_MIN_PERCENT, DEF_JUSTIFY_LAST_LINE_MIN_PERCENT, 0, 100 },
         { PROP_FORMAT_JUSTIFY_TRACKING_DELTA_MAX_BP, DEF_JUSTIFY_TRACKING_DELTA_MAX_BP, 0, 2000 },
+        { PROP_FORMAT_JUSTIFY_GLYPH_EXPANSION_ENABLED, DEF_JUSTIFY_GLYPH_EXPANSION_ENABLED, 0, 1 },
+        { PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_PERCENT, DEF_JUSTIFY_MIN_SPACE_FLOOR_PERCENT, 50, 100 },
+        { PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT, DEF_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT, 50, 100 },
     };
     for (size_t i = 0; i < sizeof(justify_limits) / sizeof(justify_limits[0]); i++) {
         p = props->getIntDef(justify_limits[i].name, justify_limits[i].def);
@@ -7237,6 +7244,19 @@ CRPropRef LVDocView::propsApply(CRPropRef props) {
             if (m_doc) // not when noDefaultDocument=true
                 if (getDocument()->setLineBreakingMode(value))
                     REQUEST_RENDER("propsApply line breaking mode")
+        } else if (name == PROP_FORMAT_JUSTIFY_GLYPH_EXPANSION_ENABLED) {
+            int value = props->getIntDef(PROP_FORMAT_JUSTIFY_GLYPH_EXPANSION_ENABLED, DEF_JUSTIFY_GLYPH_EXPANSION_ENABLED);
+            if (m_doc)
+                if (getDocument()->setGlyphExpansionEnabled(value))
+                    REQUEST_RENDER("propsApply glyph expansion enabled")
+        } else if (name == PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_PERCENT ||
+                name == PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT) {
+            m_props->setString(name.c_str(), value);
+            if (m_doc)
+                if (getDocument()->setMinSpaceFloorPercents(
+                        m_props->getIntDef(PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_PERCENT, DEF_JUSTIFY_MIN_SPACE_FLOOR_PERCENT),
+                        m_props->getIntDef(PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT, DEF_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT)))
+                    REQUEST_RENDER("propsApply word-space floor")
         } else if (name == PROP_FORMAT_JUSTIFY_SPACE_SHRINK_PERCENT ||
                 name == PROP_FORMAT_JUSTIFY_SPACE_STRETCH_PERCENT ||
                 name == PROP_FORMAT_JUSTIFY_TRACKING_SHRINK_PERCENT ||

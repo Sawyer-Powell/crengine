@@ -2400,6 +2400,9 @@ tinyNodeCollection::tinyNodeCollection()
 , _unusedSpaceThresholdPercent(DEF_UNUSED_SPACE_THRESHOLD_PERCENT)
 , _maxAddedLetterSpacingPercent(DEF_MAX_ADDED_LETTER_SPACING_PERCENT)
 , _lineBreakingMode(DEF_LINE_BREAKING_MODE)
+, _justifyGlyphExpansionEnabled(DEF_JUSTIFY_GLYPH_EXPANSION_ENABLED)
+, _justifyMinSpaceFloorPercent(DEF_JUSTIFY_MIN_SPACE_FLOOR_PERCENT)
+, _justifyMinSpaceFloorEmergencyPercent(DEF_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT)
 , _justifySpaceShrinkPercent(DEF_JUSTIFY_SPACE_SHRINK_PERCENT)
 , _justifySpaceStretchPercent(DEF_JUSTIFY_SPACE_STRETCH_PERCENT)
 , _justifyTrackingShrinkPercent(DEF_JUSTIFY_TRACKING_SHRINK_PERCENT)
@@ -2462,6 +2465,9 @@ tinyNodeCollection::tinyNodeCollection( tinyNodeCollection & v )
 , _unusedSpaceThresholdPercent(DEF_UNUSED_SPACE_THRESHOLD_PERCENT)
 , _maxAddedLetterSpacingPercent(DEF_MAX_ADDED_LETTER_SPACING_PERCENT)
 , _lineBreakingMode(DEF_LINE_BREAKING_MODE)
+, _justifyGlyphExpansionEnabled(DEF_JUSTIFY_GLYPH_EXPANSION_ENABLED)
+, _justifyMinSpaceFloorPercent(DEF_JUSTIFY_MIN_SPACE_FLOOR_PERCENT)
+, _justifyMinSpaceFloorEmergencyPercent(DEF_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT)
 , _justifySpaceShrinkPercent(DEF_JUSTIFY_SPACE_SHRINK_PERCENT)
 , _justifySpaceStretchPercent(DEF_JUSTIFY_SPACE_STRETCH_PERCENT)
 , _justifyTrackingShrinkPercent(DEF_JUSTIFY_TRACKING_SHRINK_PERCENT)
@@ -3945,6 +3951,9 @@ LFormattedText * lxmlDocBase::createFormattedText()
             _justifyDoubleHyphenDemerits, _justifyFinalHyphenDemerits,
             _justifyEmergencyStretchPercent, _justifyLastLineMinPercent,
             _justifyTrackingDeltaMaxBp);
+    p->setGlyphExpansionEnabled(_justifyGlyphExpansionEnabled);
+    p->setMinSpaceFloorPercents(_justifyMinSpaceFloorPercent,
+            _justifyMinSpaceFloorEmergencyPercent);
     p->setCJKWidthScalePercent(_cjkWidthScalePercent);
     p->setHighlightOptions(&_highlightOptions);
     return p;
@@ -18472,6 +18481,9 @@ lUInt32 tinyNodeCollection::calcStyleHash(bool already_rendered, lUInt32 force_n
     // pass cannot reuse incomplete chapter fragments from another mode/config.
     res = res * 31 + 24; // optimized-justification layout hash version
     res = res * 31 + _lineBreakingMode;
+    res = res * 31 + _justifyGlyphExpansionEnabled;
+    res = res * 31 + _justifyMinSpaceFloorPercent;
+    res = res * 31 + _justifyMinSpaceFloorEmergencyPercent;
     res = res * 31 + _justifySpaceShrinkPercent;
     res = res * 31 + _justifySpaceStretchPercent;
     res = res * 31 + _justifyTrackingShrinkPercent;

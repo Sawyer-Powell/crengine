@@ -101,6 +101,9 @@
 #define PROP_FORMAT_JUSTIFY_EMERGENCY_STRETCH_PERCENT "crengine.style.justify.emergency.stretch.percent"
 #define PROP_FORMAT_JUSTIFY_LAST_LINE_MIN_PERCENT     "crengine.style.justify.last.line.min.percent"
 #define PROP_FORMAT_JUSTIFY_TRACKING_DELTA_MAX_BP     "crengine.style.justify.tracking.delta.max.bp"
+#define PROP_FORMAT_JUSTIFY_GLYPH_EXPANSION_ENABLED   "crengine.style.justify.glyph.expansion.enabled"
+#define PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_PERCENT   "crengine.style.justify.min.space.floor.percent"
+#define PROP_FORMAT_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT "crengine.style.justify.min.space.floor.emergency.percent"
 // CJK char width expansion (% of nominal width)
 #define PROP_FORMAT_CJK_WIDTH_SCALE_PERCENT          "crengine.style.cjk.width.scale.percent"
 

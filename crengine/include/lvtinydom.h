@@ -130,6 +130,9 @@ extern const int gDOMVersionCurrent;
 #define DEF_JUSTIFY_EMERGENCY_STRETCH_PERCENT 12
 #define DEF_JUSTIFY_LAST_LINE_MIN_PERCENT 50
 #define DEF_JUSTIFY_TRACKING_DELTA_MAX_BP 0
+#define DEF_JUSTIFY_GLYPH_EXPANSION_ENABLED 0
+#define DEF_JUSTIFY_MIN_SPACE_FLOOR_PERCENT 80
+#define DEF_JUSTIFY_MIN_SPACE_FLOOR_EMERGENCY_PERCENT 70
 #define DEF_CJK_WIDTH_SCALE_PERCENT 100
 
 #define NODE_DISPLAY_STYLE_HASH_UNINITIALIZED 0xFFFFFFFF
@@ -591,6 +594,9 @@ protected:
     int  _justifyEmergencyStretchPercent;
     int  _justifyLastLineMinPercent;
     int  _justifyTrackingDeltaMaxBp;
+    int  _justifyGlyphExpansionEnabled;
+    int  _justifyMinSpaceFloorPercent;
+    int  _justifyMinSpaceFloorEmergencyPercent;
     int  _cjkWidthScalePercent;
 
     lUInt32 _nodeStyleHash;
@@ -748,6 +754,22 @@ public:
         return true;
     }
 
+    bool setGlyphExpansionEnabled(int enabled) {
+        if (enabled == _justifyGlyphExpansionEnabled)
+            return false;
+        _justifyGlyphExpansionEnabled = enabled;
+        _renderedBlockCache.clear();
+        return true;
+    }
+    bool setMinSpaceFloorPercents(int normalPercent, int emergencyPercent) {
+        if (normalPercent == _justifyMinSpaceFloorPercent &&
+                emergencyPercent == _justifyMinSpaceFloorEmergencyPercent)
+            return false;
+        _justifyMinSpaceFloorPercent = normalPercent;
+        _justifyMinSpaceFloorEmergencyPercent = emergencyPercent;
+        _renderedBlockCache.clear();
+        return true;
+    }
     int getCJKWidthScalePercent() {
         return _cjkWidthScalePercent;
     }

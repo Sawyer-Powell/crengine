@@ -83,9 +83,7 @@ public:
     }
     void put( LVFontGlyphCacheItem * item );
     void remove( LVFontGlyphCacheItem * item );
-#if USE_GLYPHCACHE_HASHTABLE != 1
     void refresh( LVFontGlyphCacheItem * item );
-#endif
     void clear();
 };
 
@@ -558,6 +556,8 @@ public:
     virtual bool kerningEnabled() { return false; }
     /// returns true if this font can render horizontally expanded glyph variants
     virtual bool supportsGlyphExpansion() { return false; }
+    /// returns true if the primary face has a glyph for c (no fallback traversal)
+    virtual bool hasPrimaryGlyph(lChar32 c) { return false; }
     // Obsolete:
     // virtual int getKerningOffset(lChar32 ch1, lChar32 ch2, lChar32 def_char) { CR_UNUSED3(ch1,ch2,def_char); return 0; }
 

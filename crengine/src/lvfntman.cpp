@@ -1257,8 +1257,10 @@ LVFontGlyphCacheItem * LVFontLocalGlyphCache::getByChar(lChar32 ch)
     LVFontGlyphCacheItem *ptr = 0;
     GlyphCacheItemData data;
     data.ch = ch;
-    if (hashTable.get(data, ptr))
+    if (hashTable.get(data, ptr)) {
+        global_cache->refresh(ptr);
         return ptr;
+    }
 #else
     LVFontGlyphCacheItem * ptr = head;
     for ( ; ptr; ptr = ptr->next_local ) {
@@ -1279,8 +1281,10 @@ LVFontGlyphCacheItem * LVFontLocalGlyphCache::getByIndex(lUInt32 index)
     LVFontGlyphCacheItem *ptr = 0;
     GlyphCacheItemData data;
     data.gindex = index;
-    if (hashTable.get(data, ptr))
+    if (hashTable.get(data, ptr)) {
+        global_cache->refresh(ptr);
         return ptr;
+    }
 #else
     LVFontGlyphCacheItem *ptr = head;
     for (; ptr; ptr = ptr->next_local) {
@@ -1332,7 +1336,6 @@ void LVFontLocalGlyphCache::remove( LVFontGlyphCacheItem * item )
 #endif
 }
 
-#if USE_GLYPHCACHE_HASHTABLE != 1
 void LVFontGlobalGlyphCache::refresh( LVFontGlyphCacheItem * item )
 {
     FONT_GLYPH_CACHE_GUARD
@@ -1342,7 +1345,6 @@ void LVFontGlobalGlyphCache::refresh( LVFontGlyphCacheItem * item )
         putNoLock( item );
     }
 }
-#endif
 
 void LVFontGlobalGlyphCache::put( LVFontGlyphCacheItem * item )
 {
@@ -1540,6 +1542,7 @@ protected:
     LVFontGlobalGlyphCache * _globalCache;
     int           _face_index;
     bool          _loaded_from_file;
+    bool          _is_variable_font;
     struct ExpandedFaceCache {
         int eps_milli;
         FT_Face face;
@@ -1786,7 +1789,8 @@ public:
 
     LVFreeTypeFace( LVMutex &mutex, FT_Library  library, LVFontGlobalGlyphCache * globalCache )
         : _mutex(mutex), _fontFamily(css_ff_sans_serif), _library(library), _face(NULL)
-        , _globalCache(globalCache), _face_index(0), _loaded_from_file(false), _face_size(0)
+        , _globalCache(globalCache), _face_index(0), _loaded_from_file(false)
+        , _is_variable_font(false), _face_size(0)
         , _size(0), _hyphen_width(0), _baseline(0), _weight(400), _italic(0)
         , _underline_offset(0), _underline_thickness(0), _extra_metric(NULL)
         , _glyph_cache(globalCache), _drawMonochrome(false)
@@ -1830,7 +1834,12 @@ public:
 
     virtual bool supportsGlyphExpansion() {
         return _face != NULL && _synth_weight == 0 && _italic != 2 &&
+               !_is_variable_font &&
                ((_loaded_from_file && !_fileName.empty()) || !_font_buf.isNull());
+    }
+    virtual bool hasPrimaryGlyph(lChar32 c) {
+        if ( !_face ) return false;
+        return FT_Get_Char_Index(_face, (FT_ULong)c) != 0;
     }
 
     ExpandedFaceCache * getExpandedFace(int eps_milli) {
@@ -1850,6 +1859,17 @@ public:
             if ( nf ) FT_Done_Face(nf);
             return NULL;
         }
+        if ( _loaded_from_file && !_fileName.empty() ) {
+            if ( _fileName.endsWith(".pfb") || _fileName.endsWith(".pfa") ) {
+                lString8 kernFile = _fileName.substr(0, _fileName.length()-4);
+                if ( LVFileExists(Utf8ToUnicode(kernFile) + ".afm") ) kernFile += ".afm";
+                else if ( LVFileExists(Utf8ToUnicode(kernFile) + ".pfm") ) kernFile += ".pfm";
+                else kernFile.clear();
+                if ( !kernFile.empty() ) FT_Attach_File(nf, kernFile.c_str());
+            }
+        }
+        if (FT_Select_Charmap(nf, FT_ENCODING_UNICODE))
+            FT_Select_Charmap(nf, FT_ENCODING_MS_SYMBOL);
         err = FT_Set_Pixel_Sizes(nf, 0, _face_size);
         if ( err != FT_Err_Ok ) {
             FT_Done_Face(nf);
@@ -1867,7 +1887,7 @@ public:
                 }
                 FT_Set_Var_Design_Coordinates(nf, mm_var->num_axis, coords);
                 delete[] coords;
-                FT_Done_MM_Var(_library, mm_var);
+                FT_DONE_MM_VAR(_library, mm_var);
             }
         }
         FT_Matrix mat;
@@ -1891,6 +1911,7 @@ public:
     }
 
     void clearCache() {
+        clearExpandedFaces();
         _glyph_cache.clear();
         _wcache.clear();
         _lsbcache.clear();
@@ -2262,6 +2283,7 @@ public:
                    bool monochrome, bool italicize, int weight, int face_size) {
         //FT_Face_SetUnpatentedHinting( _face, 1 );
         _face_index = index;
+        _is_variable_font = FT_HAS_MULTIPLE_MASTERS(_face) ? true : false;
         _slot = _face->glyph;
         _faceName = familyName(_face);
         _face_size = face_size > 0 ? face_size : size;
@@ -4289,7 +4311,10 @@ public:
         int text_height = transform_stretch ? target_h : _height;
         if ( y + text_height < clip.top || y >= clip.bottom )
             return 0;
-        int glyph_exp_milli = (flags & LFNT_HINT_GLYPH_EXPANSION) ? target_h : 0;
+        int glyph_exp_milli = 0;
+        if ( (flags & LFNT_HINT_GLYPH_EXPANSION) && !transform_stretch &&
+                !distributed_tracking && target_h >= -100 && target_h <= 100 )
+            glyph_exp_milli = target_h;
         bool expanded_draw = false;
         int expanded_scale = 1000;
         int expanded_x0 = x;
@@ -4528,7 +4553,8 @@ public:
                         printf(" => %d > %d\n", fb_t_start, fb_t_end);
                     #endif
                     // Adjust DrawTextString() params for fallback drawing
-                    lUInt32 fb_flags = flags | LFNT_HINT_IS_FALLBACK_FONT;
+                    lUInt32 fb_flags = (flags | LFNT_HINT_IS_FALLBACK_FONT) &
+                            ~LFNT_HINT_GLYPH_EXPANSION;
                     fb_flags &= ~LFNT_DRAW_DECORATION_MASK; // main font will do text decoration
                     // We must keep direction, but we should drop BOT/EOT flags
                     // if this segment is not at start/end (this might be bogus
@@ -4548,8 +4574,13 @@ public:
                     int fb_advance = fallback->DrawTextString( buf, x, fb_y,
                        fb_text, fb_len,
                        def_char, palette, fb_addHyphen, lang_cfg, fb_flags, letter_spacing,
-                       width, text_decoration_back_gap, target_w, target_h, svg_collector );
-                    x += fb_advance;
+                       width, text_decoration_back_gap, target_w, -1, svg_collector );
+                    if ( expanded_draw ) {
+                        expanded_native_x += fb_advance;
+                        x = expanded_x0 + (int)(((long long)expanded_native_x * expanded_scale + 500) / 1000);
+                    }
+                    else
+                        x += fb_advance;
                     #ifdef DEBUG_DRAW_TEXT
                         printf("DTHB ### drawn past notdef > X+= %d\n[...]", fb_advance);
                     #endif
@@ -4690,6 +4721,17 @@ public:
                                    item, palette);
                         x += hw;
                         expanded_native_x += native_hw;
+                    }
+                    else {
+                        LVFontGlyphCacheItem *fbItem = getGlyph(ch, def_char);
+                        if ( fbItem ) {
+                            drawGlyphItem(buf, x + fbItem->origin_x,
+                                       y + _baseline - fbItem->origin_y,
+                                       fbItem, palette);
+                            int native_hw = getHyphenWidth();
+                            x += fbItem->advance;
+                            expanded_native_x += native_hw;
+                        }
                     }
                 }
                 else {
@@ -5213,6 +5255,8 @@ public:
     virtual hinting_mode_t getHintingMode() const  { return _font->getHintingMode(); }
     virtual void clearCache()      { _font->clearCache(); }
     virtual bool kerningEnabled()  { return _font->kerningEnabled(); }
+    virtual bool supportsGlyphExpansion() { return _font->supportsGlyphExpansion(); }
+    virtual bool hasPrimaryGlyph(lChar32 c) { return _font->hasPrimaryGlyph(c); }
     virtual bool IsNull()  const   { return _font->IsNull(); }
     virtual bool operator!() const { return !_font; }
     virtual void Clear()           { _wrappedRef.Clear(); }

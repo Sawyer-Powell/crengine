@@ -332,6 +332,9 @@ typedef struct
    lInt32                justify_emergency_stretch_percent;
    lInt32                justify_last_line_min_percent;
    lInt32                justify_tracking_delta_max_bp;
+   lInt32                justify_glyph_expansion_enabled;
+   lInt32                justify_min_space_floor_percent;
+   lInt32                justify_min_space_floor_emergency_percent;
    // CJK char width
    lInt32                cjk_width_scale_percent; /**< scale the normal width of all CJK chars in all fonts by this percent */
 
@@ -459,6 +462,11 @@ public:
             int doubleHyphenDemerits, int finalHyphenDemerits,
             int emergencyStretchPercent, int lastLineMinPercent,
             int trackingDeltaMaxBp);
+
+    /// enable/disable horizontal glyph expansion (0/1)
+    void setGlyphExpansionEnabled(int enabled);
+    /// set hard minimum word-space floor percents (normal, emergency)
+    void setMinSpaceFloorPercents(int normalPercent, int emergencyPercent);
 
     /// set CJK glyph width scaling percent option (100..150%)
     // (scale the nominal width of all CJK chars in all fonts by this percent)
