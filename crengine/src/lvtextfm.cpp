@@ -5856,7 +5856,9 @@ public:
                             bool allow_emergency_stretch,
                             bool force_quality_fallback,
                             const std::vector<bool> * hyphenation,
-                            long long * result_cost = NULL) {
+                            long long * result_cost = NULL,
+                            int weight_profile = 0,
+                            std::vector<int> * result_lsars = NULL) {
         const char * dev_env = getenv("CR3_KP_MAX_DEV_WEIGHT");
         double dev_weight = dev_env ? atof(dev_env) : 50000.0;
         const char * grad_env = getenv("CR3_KP_GRAD_SCALE");
@@ -5867,6 +5869,26 @@ public:
         double steep_weight = steep_env ? atof(steep_env) : 20000.0;
         const char * adjsteep_env = getenv("CR3_KP_ADJ_STEEP_WEIGHT");
         double adj_steep_weight = adjsteep_env ? atof(adjsteep_env) : 100000.0;
+        if ( weight_profile == 1 ) {
+            // Minimax/regional-drift candidate schedule: much steeper
+            // deviation and adjacent penalties.
+            dev_weight *= 10.0;
+            steep_weight *= 25.0;
+            adj_steep_weight *= 20.0;
+            grad_scale *= 2.0;
+        }
+        bool dump_edges = false;
+        {
+            const char * df = getenv("CR3_KP_DUMP_FILE");
+            const char * dp = getenv("CR3_KP_DUMP_PREFIX");
+            if ( df && *df && dp && *dp ) {
+                int plen = (int)strlen(dp);
+                dump_edges = m_length >= plen;
+                for ( int di=0; di<plen && dump_edges; di++ )
+                    if ( m_text[di] != (lChar32)(unsigned char)dp[di] )
+                        dump_edges = false;
+            }
+        }
         const int CLASS_MIN = -10;
         const int CLASS_MAX = 15;
         const int CLASS_COUNT = CLASS_MAX - CLASS_MIN + 1;
@@ -6101,6 +6123,19 @@ public:
                 int total_stretch = std::max(0, maximum_adjustment);
                 int capacity = diff < 0 ? total_shrink : total_stretch;
                 int emergency_excess = 0;
+                if ( dump_edges ) {
+                    const char * df = getenv("CR3_KP_DUMP_FILE");
+                    static FILE * dfp = NULL;
+                    if ( !dfp ) dfp = fopen(df, "a");
+                    if ( dfp )
+                        fprintf(dfp, "E %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+                                allow_hyphens ? 1 : 0, tolerance,
+                                previous_pos, cur.pos, cur.hyphenated ? 1 : 0,
+                                line_start, line_end, natural_width,
+                                natural_space_total, space_count, diff,
+                                minimum_adjustment, maximum_adjustment,
+                                target_width, ragged_final ? 1 : 0, m_length);
+                }
                 if ( diff < minimum_adjustment ) {
                     if ( previous >= 0 ) {
                         // A usual positive first-line indent only narrows that
@@ -6416,19 +6451,73 @@ public:
             *result_cost = final_cost;
 
         result.clear();
+        std::vector<int> lsars_tmp;
         int current = final_candidate;
         int fitness = final_fitness;
         while ( current >= 0 ) {
             result.push_back(OptimalLineBreak(candidates[current].pos,
                                               candidates[current].hyphenated));
             size_t state = current*CLASS_COUNT + fitness;
+            lsars_tmp.push_back(last_lsar_milli[state]);
             int next_current = previous_candidate[state];
             int next_fitness = previous_fitness[state];
             current = next_current;
             fitness = next_fitness;
         }
         std::reverse(result.begin(), result.end());
+        std::reverse(lsars_tmp.begin(), lsars_tmp.end());
+        if ( result_lsars )
+            *result_lsars = lsars_tmp;
         return !result.empty() && result.back().pos == m_length-1;
+    }
+
+    static void computePathScore(const std::vector<int> & lsars,
+                                 double & max_adj, double & win3,
+                                 double & drift, double & max_abs,
+                                 double & arms) {
+        int m = (int)lsars.size();
+        if ( m > 1 ) m--; // exclude ragged final line
+        max_adj = win3 = drift = max_abs = arms = 0.0;
+        if ( m <= 0 ) return;
+        std::vector<double> v(m);
+        for ( int i=0; i<m; i++ ) {
+            v[i] = lsars[i] / 1000.0;
+            max_abs = std::max(max_abs, std::fabs(v[i]));
+        }
+        double sum_sq = 0.0;
+        for ( int i=1; i<m; i++ ) {
+            double d = std::fabs(v[i] - v[i-1]);
+            max_adj = std::max(max_adj, d);
+            sum_sq += d * d;
+        }
+        if ( m > 1 ) arms = std::sqrt(sum_sq / (m - 1));
+        if ( m >= 2 ) {
+            int third = std::max(1, m / 3);
+            double a = 0, b = 0;
+            for ( int i=0; i<third; i++ ) { a += v[i]; b += v[m-third+i]; }
+            drift = std::fabs(b - a) / third;
+        }
+        if ( m >= 3 ) {
+            double lo = 1e9, hi = -1e9;
+            for ( int i=0; i+2<m; i++ ) {
+                double mn = (v[i]+v[i+1]+v[i+2])/3.0;
+                lo = std::min(lo, mn); hi = std::max(hi, mn);
+            }
+            win3 = hi - lo;
+        }
+    }
+
+    static bool pathScoreBetter(const std::vector<int> & a,
+                                const std::vector<int> & b) {
+        double a_ma,a_w,a_d,a_x,a_ar,b_ma,b_w,b_d,b_x,b_ar;
+        computePathScore(a,a_ma,a_w,a_d,a_x,a_ar);
+        computePathScore(b,b_ma,b_w,b_d,b_x,b_ar);
+        // Lexicographic: max adjacent jump, window range, drift, max abs, ARMS.
+        if ( std::fabs(a_ma-b_ma) > 1e-6 ) return a_ma < b_ma;
+        if ( std::fabs(a_w-b_w) > 1e-6 ) return a_w < b_w;
+        if ( std::fabs(a_d-b_d) > 1e-6 ) return a_d < b_d;
+        if ( std::fabs(a_x-b_x) > 1e-6 ) return a_x < b_x;
+        return a_ar < b_ar;
     }
 
     bool tryOptimizedParagraph(src_text_fragment_t * para,
@@ -6442,10 +6531,11 @@ public:
         std::vector<OptimalLineBreak> hyphenated_breaks;
         long long unhyphenated_cost = 0;
         long long hyphenated_cost = 0;
+        std::vector<int> unhyphenated_lsars, hyphenated_lsars, best_lsars;
         bool have_unhyphenated = buildOptimalBreaks(para,
                 unhyphenated_breaks, false,
                 m_pbuffer->justify_pretolerance, false, false, NULL,
-                &unhyphenated_cost);
+                &unhyphenated_cost, 0, &unhyphenated_lsars);
 
         // A merely acceptable unhyphenated solution must not prevent a calmer
         // discretionary-hyphen sequence from being considered. Build both
@@ -6458,22 +6548,54 @@ public:
         bool have_hyphenated = buildOptimalBreaks(para,
                 hyphenated_breaks, true,
                 m_pbuffer->justify_tolerance, false, false, &hyphenation,
-                &hyphenated_cost);
+                &hyphenated_cost, 0, &hyphenated_lsars);
+        bool chosen_hyph = false, chosen_em = false;
         if ( have_unhyphenated || have_hyphenated ) {
             if ( have_hyphenated && (!have_unhyphenated ||
                     hyphenated_cost < unhyphenated_cost) ) {
                 breaks.swap(hyphenated_breaks);
+                best_lsars = hyphenated_lsars;
+                chosen_hyph = true;
             }
             else {
                 breaks.swap(unhyphenated_breaks);
+                best_lsars = unhyphenated_lsars;
             }
         }
-        else if ( !buildOptimalBreaks(para, breaks, true,
-                    m_pbuffer->justify_tolerance, true, false,
-                    &hyphenation) ) {
-            // No bounded paragraph-wide path: fall back to legacy greedy
-            // rather than expanding word gaps beyond configured limits.
-            return false;
+        else {
+            std::vector<int> em_lsars;
+            if ( !buildOptimalBreaks(para, breaks, true,
+                        m_pbuffer->justify_tolerance, true, false,
+                        &hyphenation, NULL, 0, &em_lsars) )
+                return false;
+            best_lsars = em_lsars;
+            chosen_hyph = true;
+            chosen_em = true;
+        }
+        // Best-effort lexicographic minimax candidate: rerun the same feasible
+        // graph with a much steeper deviation/adjacent schedule and keep the
+        // path with lower (maxadj, win3, drift, maxabs, ARMS).
+        {
+            std::vector<OptimalLineBreak> alt_breaks;
+            std::vector<int> alt_lsars;
+            bool have_alt = false;
+            if ( chosen_em )
+                have_alt = buildOptimalBreaks(para, alt_breaks, true,
+                        m_pbuffer->justify_tolerance, true, false,
+                        &hyphenation, NULL, 1, &alt_lsars);
+            else if ( chosen_hyph )
+                have_alt = buildOptimalBreaks(para, alt_breaks, true,
+                        m_pbuffer->justify_tolerance, false, false,
+                        &hyphenation, NULL, 1, &alt_lsars);
+            else
+                have_alt = buildOptimalBreaks(para, alt_breaks, false,
+                        m_pbuffer->justify_pretolerance, false, false,
+                        NULL, NULL, 1, &alt_lsars);
+            if ( have_alt && !best_lsars.empty() &&
+                    pathScoreBetter(alt_lsars, best_lsars) ) {
+                breaks.swap(alt_breaks);
+                best_lsars.swap(alt_lsars);
+            }
         }
 
         int pos = 0;
