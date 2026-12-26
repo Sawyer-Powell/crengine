@@ -39,6 +39,46 @@
 #if (USE_FRIBIDI==1)
 #include <fribidi.h>
 #endif
+#include <time.h>
+
+static double cre_kp_now_us() {
+    struct timespec ts;
+    if ( clock_gettime(CLOCK_MONOTONIC, &ts) == 0 )
+        return (double)ts.tv_sec * 1000000.0 + (double)ts.tv_nsec / 1000.0;
+    return 0.0;
+}
+static long long g_cre_kp_para_calls = 0;
+static long long g_cre_kp_build_calls = 0;
+static double g_cre_kp_para_total_us = 0.0;
+static std::vector<double> g_cre_kp_para_times_us;
+struct CreKPParagraphTimer {
+    double start;
+    CreKPParagraphTimer() : start(cre_kp_now_us()) {}
+    ~CreKPParagraphTimer() {
+        double d = cre_kp_now_us() - start;
+        g_cre_kp_para_calls++;
+        g_cre_kp_para_total_us += d;
+        g_cre_kp_para_times_us.push_back(d);
+    }
+};
+extern "C" void creKPStatsReset() {
+    g_cre_kp_para_calls = 0;
+    g_cre_kp_build_calls = 0;
+    g_cre_kp_para_total_us = 0.0;
+    g_cre_kp_para_times_us.clear();
+}
+extern "C" void creKPStatsSnapshot(double * out) {
+    std::vector<double> v = g_cre_kp_para_times_us;
+    std::sort(v.begin(), v.end());
+    size_t n = v.size();
+    out[0] = (double)g_cre_kp_para_calls;
+    out[1] = (double)g_cre_kp_build_calls;
+    out[2] = g_cre_kp_para_total_us;
+    out[3] = n ? v[n-1] : 0.0;
+    out[4] = n ? v[std::min(n-1, (size_t)(n*0.95))] : 0.0;
+    out[5] = n ? v[n/2] : 0.0;
+    out[6] = (double)n;
+}
 
 #define SPACE_WIDTH_SCALE_PERCENT 100
 #define MIN_SPACE_CONDENSING_PERCENT 50
@@ -5907,6 +5947,7 @@ public:
                             std::vector<int> * result_lsars = NULL,
                             int * result_tail_milli = NULL) {
         (void)weight_profile; // retained in signature for diagnostics callers
+        g_cre_kp_build_calls++;
         const char * exp_env = getenv("CR3_KP_GLYPH_EXPANSION");
         bool want_glyph_expansion = exp_env && atoi(exp_env) != 0;
         std::vector<int> glyph_levels;
@@ -6814,6 +6855,7 @@ public:
         if ( m_pbuffer->line_breaking_mode != 1 ||
                 !canOptimizeParagraph(para, preFormattedOnly) )
             return false;
+        CreKPParagraphTimer kpTimer;
         m_optimize_eligible_failed = true;
         std::vector<OptimalLineBreak> breaks;
         std::vector<OptimalLineBreak> unhyphenated_breaks;

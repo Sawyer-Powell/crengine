@@ -79,11 +79,25 @@
 static int g_kp_exp_faces_created = 0;
 static int g_kp_exp_glyph_loads = 0;
 static int g_kp_exp_glyph_hits = 0;
+static int g_kp_glyph_lru_evictions = 0;
 static bool g_kp_exp_stats_registered = false;
 static void kpExpStatsAtExit() {
     if ( getenv("CR3_KP_GLYPH_STATS") )
-        fprintf(stderr, "KPEXPSTATS faces_created=%d glyph_cache_loads=%d glyph_cache_hits=%d\n",
-                g_kp_exp_faces_created, g_kp_exp_glyph_loads, g_kp_exp_glyph_hits);
+        fprintf(stderr, "KPEXPSTATS faces_created=%d glyph_cache_loads=%d glyph_cache_hits=%d lru_evictions=%d\n",
+                g_kp_exp_faces_created, g_kp_exp_glyph_loads, g_kp_exp_glyph_hits, g_kp_glyph_lru_evictions);
+}
+extern "C" void creKPGlyphStatsReset() {
+    g_kp_exp_faces_created = 0;
+    g_kp_exp_glyph_loads = 0;
+    g_kp_exp_glyph_hits = 0;
+    g_kp_glyph_lru_evictions = 0;
+}
+extern "C" void creKPGlyphStatsSnapshot(double * out) {
+    // out[0]=faces_created, [1]=glyph_loads, [2]=glyph_hits, [3]=lru_evictions
+    out[0] = g_kp_exp_faces_created;
+    out[1] = g_kp_exp_glyph_loads;
+    out[2] = g_kp_exp_glyph_hits;
+    out[3] = g_kp_glyph_lru_evictions;
 }
 #endif
 
@@ -1347,6 +1361,7 @@ void LVFontGlobalGlyphCache::putNoLock( LVFontGlyphCacheItem * item )
         removeNoLock( removed_item );
         removed_item->local_cache->remove( removed_item );
         LVFontGlyphCacheItem::freeItem( removed_item );
+        g_kp_glyph_lru_evictions++;
     }
     // add new item to head
     item->next_global = head;
