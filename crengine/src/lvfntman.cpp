@@ -14,6 +14,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <vector>
 
 
 
@@ -73,6 +74,17 @@
 #include <hb-ft.h>
 #include <hb-ot.h>
 #include "lvhashtable.h"
+#include <stdlib.h>
+
+static int g_kp_exp_faces_created = 0;
+static int g_kp_exp_glyph_loads = 0;
+static int g_kp_exp_glyph_hits = 0;
+static bool g_kp_exp_stats_registered = false;
+static void kpExpStatsAtExit() {
+    if ( getenv("CR3_KP_GLYPH_STATS") )
+        fprintf(stderr, "KPEXPSTATS faces_created=%d glyph_cache_loads=%d glyph_cache_hits=%d\n",
+                g_kp_exp_faces_created, g_kp_exp_glyph_loads, g_kp_exp_glyph_hits);
+}
 #endif
 
 #if (USE_FONTCONFIG==1)
@@ -1504,11 +1516,23 @@ class LVFreeTypeFace : public LVFont
 protected:
     LVMutex &     _mutex;
     lString8      _fileName;
+    LVByteArrayRef _font_buf;
     lString8      _faceName;
     css_font_family_t _fontFamily;
     FT_Library    _library;
     FT_Face       _face;
     FT_GlyphSlot  _slot;
+    LVFontGlobalGlyphCache * _globalCache;
+    int           _face_index;
+    bool          _loaded_from_file;
+    struct ExpandedFaceCache {
+        int eps_milli;
+        FT_Face face;
+        FT_GlyphSlot slot;
+        LVFontLocalGlyphCache * glyph_cache;
+        ExpandedFaceCache() : eps_milli(0), face(NULL), slot(NULL), glyph_cache(NULL) {}
+    };
+    std::vector<ExpandedFaceCache *> _expanded_faces;
     FT_Matrix     _matrix; // helper matrix for fake italic metrics
     int           _face_size; // font size in pixels (requested from face, internal)
     int           _size; // font size (~ visual char height) in pixels (public)
@@ -1746,7 +1770,8 @@ public:
     FT_Library getLibrary() { return _library; }
 
     LVFreeTypeFace( LVMutex &mutex, FT_Library  library, LVFontGlobalGlyphCache * globalCache )
-        : _mutex(mutex), _fontFamily(css_ff_sans_serif), _library(library), _face(NULL), _face_size(0)
+        : _mutex(mutex), _fontFamily(css_ff_sans_serif), _library(library), _face(NULL)
+        , _globalCache(globalCache), _face_index(0), _loaded_from_file(false), _face_size(0)
         , _size(0), _hyphen_width(0), _baseline(0), _weight(400), _italic(0)
         , _underline_offset(0), _underline_thickness(0), _extra_metric(NULL)
         , _glyph_cache(globalCache), _drawMonochrome(false)
@@ -1775,6 +1800,79 @@ public:
             hb_buffer_destroy(_hb_buffer);
         #endif
         Clear();
+    }
+
+    void clearExpandedFaces() {
+        for ( size_t i=0; i<_expanded_faces.size(); i++ ) {
+            ExpandedFaceCache * ef = _expanded_faces[i];
+            if ( !ef ) continue;
+            if ( ef->glyph_cache ) delete ef->glyph_cache;
+            if ( ef->face ) FT_Done_Face(ef->face);
+            delete ef;
+        }
+        _expanded_faces.clear();
+    }
+
+    virtual bool supportsGlyphExpansion() {
+        return _face != NULL && _synth_weight == 0 && _italic != 2 &&
+               ((_loaded_from_file && !_fileName.empty()) || !_font_buf.isNull());
+    }
+
+    ExpandedFaceCache * getExpandedFace(int eps_milli) {
+        if ( eps_milli == 0 || !supportsGlyphExpansion() )
+            return NULL;
+        for ( size_t i=0; i<_expanded_faces.size(); i++ )
+            if ( _expanded_faces[i]->eps_milli == eps_milli )
+                return _expanded_faces[i];
+        FT_Face nf = NULL;
+        FT_Error err;
+        if ( _loaded_from_file && !_fileName.empty() )
+            err = FT_New_Face(_library, _fileName.c_str(), _face_index, &nf);
+        else
+            err = FT_New_Memory_Face(_library, _font_buf->get(), _font_buf->length(),
+                                     _face_index, &nf);
+        if ( err != FT_Err_Ok || !nf ) {
+            if ( nf ) FT_Done_Face(nf);
+            return NULL;
+        }
+        err = FT_Set_Pixel_Sizes(nf, 0, _face_size);
+        if ( err != FT_Err_Ok ) {
+            FT_Done_Face(nf);
+            return NULL;
+        }
+        if ( !_variations.empty() ) {
+            FT_MM_Var * mm_var = NULL;
+            if ( FT_Get_MM_Var(nf, &mm_var) == FT_Err_Ok && mm_var ) {
+                FT_Fixed * coords = new FT_Fixed[mm_var->num_axis];
+                for ( FT_UInt ai=0; ai<mm_var->num_axis; ai++ ) {
+                    lUInt32 axTag = (lUInt32)mm_var->axis[ai].tag;
+                    coords[ai] = _variations.has(axTag)
+                            ? (FT_Fixed)(_variations.get(axTag) * 65536.0f)
+                            : mm_var->axis[ai].def;
+                }
+                FT_Set_Var_Design_Coordinates(nf, mm_var->num_axis, coords);
+                delete[] coords;
+                FT_Done_MM_Var(_library, mm_var);
+            }
+        }
+        FT_Matrix mat;
+        mat.xx = (FT_Fixed)((1000LL + eps_milli) * 65536LL / 1000LL);
+        mat.xy = 0;
+        mat.yx = 0;
+        mat.yy = 65536;
+        FT_Set_Transform(nf, &mat, NULL);
+        if ( !g_kp_exp_stats_registered ) {
+            g_kp_exp_stats_registered = true;
+            atexit(kpExpStatsAtExit);
+        }
+        g_kp_exp_faces_created++;
+        ExpandedFaceCache * ef = new ExpandedFaceCache();
+        ef->eps_milli = eps_milli;
+        ef->face = nf;
+        ef->slot = nf->glyph;
+        ef->glyph_cache = new LVFontLocalGlyphCache(_globalCache);
+        _expanded_faces.push_back(ef);
+        return ef;
     }
 
     void clearCache() {
@@ -2102,6 +2200,8 @@ public:
                                             bool monochrome, bool italicize, int weight=-1, int face_size=-1 ) {
         FONT_GUARD;
         Clear();
+        _loaded_from_file = false;
+        _font_buf = buf;
         FT_Error error = FT_New_Memory_Face( _library, buf->get(), buf->length(), index, &_face ); /* create face object */
         if (error != FT_Err_Ok) {
             ft_error_trace(__func__, "FT_New_Memory_Face", error);
@@ -2116,6 +2216,8 @@ public:
         FONT_GUARD;
         Clear();
         _fileName = fname;
+        _font_buf.Clear();
+        _loaded_from_file = true;
         FT_Error error = FT_New_Face( _library, _fileName.c_str(), index, &_face ); /* create face object */
         if (error != FT_Err_Ok) {
             ft_error_trace(__func__, "FT_New_Face", error);
@@ -2144,6 +2246,7 @@ public:
     bool setupFace(int index, int size, css_font_family_t fontFamily,
                    bool monochrome, bool italicize, int weight, int face_size) {
         //FT_Face_SetUnpatentedHinting( _face, 1 );
+        _face_index = index;
         _slot = _face->glyph;
         _faceName = familyName(_face);
         _face_size = face_size > 0 ? face_size : size;
@@ -3612,6 +3715,41 @@ public:
         }
         return item;
     }
+
+    LVFontGlyphCacheItem * getExpandedGlyphByIndex(ExpandedFaceCache * ef, lUInt32 index) {
+        if ( !ef || !ef->face || !ef->glyph_cache )
+            return NULL;
+        if ( !g_kp_exp_stats_registered ) {
+            g_kp_exp_stats_registered = true;
+            atexit(kpExpStatsAtExit);
+        }
+        LVFontGlyphCacheItem *item = ef->glyph_cache->getByIndex(index);
+        if ( item ) {
+            g_kp_exp_glyph_hits++;
+            return item;
+        }
+        g_kp_exp_glyph_loads++;
+        int rend_flags = FT_LOAD_RENDER | ( !_drawMonochrome ? FT_LOAD_TARGET_LIGHT : FT_LOAD_TARGET_MONO );
+        if (_hintingMode == HINTING_MODE_BYTECODE_INTERPRETOR)
+            rend_flags |= FT_LOAD_NO_AUTOHINT;
+        else if (_hintingMode == HINTING_MODE_AUTOHINT)
+            rend_flags |= FT_LOAD_FORCE_AUTOHINT;
+        else if (_hintingMode == HINTING_MODE_DISABLED)
+            rend_flags |= FT_LOAD_NO_AUTOHINT | FT_LOAD_NO_HINTING;
+        if ( FT_HAS_COLOR(ef->face) && _hintingMode != HINTING_MODE_DISABLED )
+            rend_flags |= FT_LOAD_COLOR;
+        int error = FT_Load_Glyph(ef->face, index, rend_flags);
+        if ( error == FT_Err_Execution_Too_Long && _hintingMode == HINTING_MODE_BYTECODE_INTERPRETOR ) {
+            rend_flags |= FT_LOAD_NO_HINTING;
+            error = FT_Load_Glyph(ef->face, index, rend_flags);
+        }
+        if ( error )
+            return NULL;
+        item = newItem(ef->glyph_cache, index, ef->slot);
+        if ( item )
+            ef->glyph_cache->put(item);
+        return item;
+    }
 #endif
 
 //    /** \brief get glyph image in 1 byte per pixel format
@@ -4136,6 +4274,22 @@ public:
         int text_height = transform_stretch ? target_h : _height;
         if ( y + text_height < clip.top || y >= clip.bottom )
             return 0;
+        int glyph_exp_milli = (flags & LFNT_HINT_GLYPH_EXPANSION) ? target_h : 0;
+        bool expanded_draw = false;
+        int expanded_scale = 1000;
+        int expanded_x0 = x;
+        int expanded_native_x = 0;
+        ExpandedFaceCache * expanded_face = NULL;
+        if ( glyph_exp_milli != 0 ) {
+            if ( _kerningMode == KERNING_MODE_HARFBUZZ && supportsGlyphExpansion() ) {
+                expanded_face = getExpandedFace(glyph_exp_milli);
+                if ( expanded_face ) {
+                    expanded_draw = true;
+                    expanded_scale = 1000 + glyph_exp_milli;
+                    target_h = -1;
+                }
+            }
+        }
 
         int i;
         //lUInt16 prev_width = 0;
@@ -4260,6 +4414,10 @@ public:
             int tracking_points_done = tracking_packed >> 16;
             int tracking_width_done = tracking_points > 0
                     ? tracking_width * tracking_points_done / tracking_points : 0;
+            if ( expanded_draw ) {
+                expanded_native_x = 0;
+                x = expanded_x0;
+            }
             while (hg < glyph_count) { // hg is the start of a new cluster at this point
                 bool draw_with_fallback = false;
                 int hcl = glyph_info[hg].cluster;
@@ -4397,7 +4555,9 @@ public:
                             svg_collector->addGlyph();
                             continue;
                         }
-                        LVFontGlyphCacheItem *item = getGlyphByIndex(glyph_info[i].codepoint);
+                        LVFontGlyphCacheItem *item = expanded_draw
+                                ? getExpandedGlyphByIndex(expanded_face, glyph_info[i].codepoint)
+                                : getGlyphByIndex(glyph_info[i].codepoint);
                         if (item) {
                             if ( transform_stretch ) {
                                 // Stretched drawing of glyph to the x/y/w/h provided (used with MathML)
@@ -4417,68 +4577,53 @@ public:
                                     printf("%x(x=%d+%d,w=%d) ", glyph_info[i].codepoint, x,
                                             item->origin_x + FONT_METRIC_TO_PX(glyph_pos[i].x_offset), w);
                                 #endif
-                                if ( flags & LFNT_HINT_CJK_ALTERED_WIDTH ) {
+                                if ( expanded_draw ) {
+                                    long long native_offset = (long long)expanded_native_x +
+                                            FONT_METRIC_TO_PX(glyph_pos[i].x_offset);
+                                    int draw_x = expanded_x0 +
+                                            (int)((native_offset * expanded_scale + (native_offset >= 0 ? 500 : -500)) / 1000);
+                                    drawGlyphItem(buf,
+                                          draw_x + item->origin_x,
+                                          y + _baseline - item->origin_y - FONT_METRIC_TO_PX(glyph_pos[i].y_offset),
+                                          item, palette);
+                                    expanded_native_x += w;
+                                    x = expanded_x0 + (int)(((long long)expanded_native_x * expanded_scale + 500) / 1000);
+                                }
+                                else if ( flags & LFNT_HINT_CJK_ALTERED_WIDTH ) {
                                     int orig_width = width;
                                     if ( flags & LFNT_HINT_CJK_SCALED_WIDTH ) {
-                                        // We want the below positionning to work inside the unscaled original glyph width
-                                        // (this feels like the most natural way to handle this, but may not look optimal
-                                        // when there are multiple consecutive opening/closing such flexible cjk chars)
-                                        int cjk_width_scale_percent = target_w; // We've passed it via this unused param
+                                        int cjk_width_scale_percent = target_w;
                                         x += (w * cjk_width_scale_percent / 100 - w) / 2;
                                         width = width * 100 / cjk_width_scale_percent;
                                     }
-                                    // We got x and have w of a fullwidth CJK char, normally some punctuation
-                                    // char whose blackbox is narrow and smaller or equal to half its width.
-                                    // But the position of this blackbox may depends on the opening/closing
-                                    // punctuation status, and on the language requested (Simplified Chinese
-                                    // get punctuations left- or right-anchored in the glyph, while Traditional
-                                    // Chinese may get them centered in the glyph). We only know about the glyph
-                                    // returned by the font here, so we should try to guess how to shift the
-                                    // drawing to get this glyph to look alright in half of w at the original x.
                                     if ( item->origin_x + item->bmp_width <= w/2 ) {
-                                        // Glyph fully in the left half part (ie. Simplified Chinese closing punctuation)
-                                        // Nothing to tweak.
                                     }
                                     else if ( item->origin_x >= w/2 ) {
-                                        // Glyph fully in the right half part (ie. Simplified Chinese opening punctuation)
                                         x += width - w;
                                     }
                                     else if ( item->origin_x <= w*1/5 && w - item->origin_x - item->bmp_width >= w*2/5) {
-                                        // With some fonts (ie. SimSun), some left/right glyphs may leak slightly over
-                                        // the middle: do a few more checks to catch these and handle them as above.
-                                        // Glyph mostly in the left half part: nothing to tweak
                                     }
                                     else if ( item->origin_x >= w*2/5 && w - item->origin_x - item->bmp_width <= w*1/5) {
-                                        // Glyph mostly in the rightly half part
                                         x += width - w;
                                     }
                                     else {
-                                        // Glyph overlapping the middle of the glyph (ie. Traditional Chinese opening
-                                        // or closing punctuation), so probably centered in its glyph.
-                                        // We want to keep it centered in the provided width.
                                         x += (width - w) / 2;
                                     }
-                                    width = orig_width; // restore it in case we tweaked it
-                                    // We draw such CJK glyph one by one, so make sure the 'x += w' just below
-                                    // gives x=x0+width, which is necessary to correctly draw any underline
+                                    width = orig_width;
                                     w = x0 + width - x;
-                                    // Note: no thought given about what we should do if non-zero letter_spacing
                                 }
                                 else if ( flags & LFNT_HINT_CJK_SCALED_WIDTH ) {
-                                    // We need to shift x by half of what was added for scaling.
-                                    // (We could use 'width', which should usually be the glyph 'w' scaled, but we
-                                    // don't, as it may have been increased by overlap correction.)
-                                    int cjk_width_scale_percent = target_w; // We've passed it via this unused param
+                                    int cjk_width_scale_percent = target_w;
                                     x += (w * cjk_width_scale_percent / 100 - w) / 2;
-                                    // We draw such CJK glyph one by one, so also make sure the 'x += w' just below
-                                    // gives x=x0+width, which is necessary to correctly draw any underline
                                     w = x0 + width - x;
                                 }
-                                drawGlyphItem(buf,
+                                if ( !expanded_draw ) {
+                                    drawGlyphItem(buf,
                                           x + item->origin_x + FONT_METRIC_TO_PX(glyph_pos[i].x_offset),
                                           y + _baseline - item->origin_y - FONT_METRIC_TO_PX(glyph_pos[i].y_offset),
                                           item, palette);
-                                x += w;
+                                    x += w;
+                                }
                             }
                         }
                         #ifdef DEBUG_DRAW_TEXT
@@ -4488,17 +4633,20 @@ public:
                     }
                     // Whole cluster drawn: add letter spacing
                     if ( x > prev_x ) {
-                        // But only if this cluster has some advance
-                        // (e.g. a soft-hyphen makes its own cluster, that
-                        // draws a space glyph, but with no advance)
-                        x += letter_spacing;
-                        if ( tracking_points_done < tracking_points &&
-                                hg2 < glyph_count ) {
-                            tracking_points_done++;
-                            int target_done = tracking_width *
-                                    tracking_points_done / tracking_points;
-                            x += target_done - tracking_width_done;
-                            tracking_width_done = target_done;
+                        if ( expanded_draw ) {
+                            expanded_native_x += letter_spacing;
+                            x = expanded_x0 + (int)(((long long)expanded_native_x * expanded_scale + 500) / 1000);
+                        }
+                        else {
+                            x += letter_spacing;
+                            if ( tracking_points_done < tracking_points &&
+                                    hg2 < glyph_count ) {
+                                tracking_points_done++;
+                                int target_done = tracking_width *
+                                        tracking_points_done / tracking_points;
+                                x += target_done - tracking_width_done;
+                                tracking_width_done = target_done;
+                            }
                         }
                     }
                 }
@@ -4516,13 +4664,28 @@ public:
 
             if (addHyphen) {
                 ch = getHyphChar();
-                LVFontGlyphCacheItem *item = getGlyph(ch, def_char);
-                if (item) {
-                    w = item->advance;
-                    drawGlyphItem(buf, x + item->origin_x,
-                               y + _baseline - item->origin_y,
-                               item, palette);
-                    x  += w; // + letter_spacing; (let's not add any letter-spacing after hyphen)
+                if ( expanded_draw ) {
+                    FT_UInt hidx = FT_Get_Char_Index(expanded_face->face, (FT_ULong)ch);
+                    LVFontGlyphCacheItem *item = hidx ? getExpandedGlyphByIndex(expanded_face, hidx) : NULL;
+                    if ( item ) {
+                        int native_hw = getHyphenWidth();
+                        int hw = (native_hw * expanded_scale + 500) / 1000;
+                        drawGlyphItem(buf, x + item->origin_x,
+                                   y + _baseline - item->origin_y,
+                                   item, palette);
+                        x += hw;
+                        expanded_native_x += native_hw;
+                    }
+                }
+                else {
+                    LVFontGlyphCacheItem *item = getGlyph(ch, def_char);
+                    if (item) {
+                        w = item->advance;
+                        drawGlyphItem(buf, x + item->origin_x,
+                                   y + _baseline - item->origin_y,
+                                   item, palette);
+                        x  += w; // + letter_spacing; (let's not add any letter-spacing after hyphen)
+                    }
                 }
             }
 
@@ -4953,6 +5116,8 @@ public:
     {
         LVLock lock(_mutex);
         clearCache();
+        clearExpandedFaces();
+        _font_buf.Clear();
         #if USE_HARFBUZZ==1
         if (_hb_font) {
             hb_font_destroy(_hb_font);

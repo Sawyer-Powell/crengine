@@ -235,6 +235,7 @@ typedef struct
    lUInt16            width_overflow; /**< right edge glyph overflow over width (when hanging punctuation) */
    lUInt8             flags;       /**< flags */
    lUInt8             align;       /**< alignment */
+   lInt16             glyph_expansion; /**< horizontal glyph expansion in per-mille (0=normal) */
 } formatted_line_t;
 
 /** \brief Text formatter embedded float

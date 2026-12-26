@@ -235,6 +235,7 @@ enum kerning_mode_t {
 #define LFNT_HINT_CJK_ALTERED_WIDTH      0x0200 /// CJK full width glyph is to be shifted to look correct in a non-nominal width
 #define LFNT_HINT_CJK_SCALED_WIDTH       0x0400 /// CJK full width glyph has been scaled by cjk_width_scale_percent
 #define LFNT_HINT_DISTRIBUTED_TRACKING   0x0800 /// target_w pixels of tracking are spread across target_h glyph gaps
+#define LFNT_HINT_GLYPH_EXPANSION        0x0080 /// horizontal glyph expansion; signed per-mille in target_h (0=normal)
 
 // These 4 translate from LTEXT_TD_* equivalents (see lvtextfm.h). Keep them in sync.
 #define LFNT_DRAW_UNDERLINE              0x1000 /// underlined text
@@ -555,6 +556,8 @@ public:
     virtual ~LVFont() { }
 
     virtual bool kerningEnabled() { return false; }
+    /// returns true if this font can render horizontally expanded glyph variants
+    virtual bool supportsGlyphExpansion() { return false; }
     // Obsolete:
     // virtual int getKerningOffset(lChar32 ch1, lChar32 ch2, lChar32 def_char) { CR_UNUSED3(ch1,ch2,def_char); return 0; }
 

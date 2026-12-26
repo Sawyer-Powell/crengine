@@ -460,6 +460,7 @@ public:
     bool m_hanging_punctuation;
     bool m_using_optimal_breaks;
     bool m_using_optimized_spacing;
+    int  m_optimized_line_expansion;
     bool m_mark_greedy_fallback;
     bool m_optimize_eligible_failed;
     int m_diag_para_align_override;
@@ -538,6 +539,7 @@ public:
         m_hanging_punctuation = false;
         m_using_optimal_breaks = false;
         m_using_optimized_spacing = false;
+        m_optimized_line_expansion = 0;
         m_mark_greedy_fallback = false;
         m_optimize_eligible_failed = false;
         m_diag_para_align_override = 0;
@@ -3165,6 +3167,7 @@ public:
                     "\"para_align\":%d,\"usable_width\":%d,"
                     "\"from_hyphenation\":%d,\"ends_hyphenated\":%d,"
                     "\"word_count\":%d,\"line_width\":%d,"
+                    "\"glyph_expansion\":%d,"
                     "\"natural_spaces\":[",
                 m_pbuffer->line_breaking_mode, diag_page,
                 m_diag_current_para, m_diag_line_index,
@@ -3172,7 +3175,8 @@ public:
                 m_diag_usable_width,
                 m_diag_line_from_hyphenation ? 1 : 0,
                 m_diag_line_ends_hyphenated ? 1 : 0,
-                (int)frmline->word_count, (int)frmline->width);
+                (int)frmline->word_count, (int)frmline->width,
+                (int)frmline->glyph_expansion);
         bool first_gap = true;
         int natural_total = 0;
         int actual_total = 0;
@@ -4180,6 +4184,7 @@ public:
         formatted_line_t * frmline =  lvtextAddFormattedLine( m_pbuffer );
         frmline->y = m_y;
         frmline->x = x;
+        frmline->glyph_expansion = (lInt16)m_optimized_line_expansion;
         // This new line starts with a minimal height and baseline, as set from the
         // paragraph parent node (by lvrend.cpp renderFinalBlock()). These may get
         // increased if some inline elements need more, but not decreased.
@@ -5357,6 +5362,46 @@ public:
                     }
                 }
 
+                if ( m_optimized_line_expansion != 0 &&
+                        !(srcline->flags & LTEXT_SRC_IS_OBJECT) &&
+                        !(word->flags & LTEXT_WORD_IS_CJK) &&
+                        !(word->flags & (LTEXT_WORD_IS_IMAGE|LTEXT_WORD_IS_INLINE_BOX|LTEXT_WORD_IS_PAD)) ) {
+                    // Expand glyph advances only; trailing word space stays
+                    // natural and is later absorbed by word-space justification.
+                    int native_space = 0;
+                    if ( word->flags & LTEXT_WORD_CAN_ADD_SPACE_AFTER ) {
+                        native_space = word->added_letter_spacing;
+                        if ( native_space <= 0 ) {
+                            int last_ns = i - 1;
+                            while ( last_ns >= wstart && (m_flags[last_ns] & LCHAR_IS_SPACE) )
+                                last_ns--;
+                            if ( last_ns < i - 1 ) {
+                                int base = last_ns >= wstart ? m_widths[last_ns]
+                                        : (wstart > 0 ? m_widths[wstart-1] : 0);
+                                native_space = m_widths[i-1] - base;
+                                if ( native_space < 0 ) native_space = 0;
+                            }
+                        }
+                    }
+                    int glyph_part = word->width - native_space;
+                    if ( glyph_part < 0 ) glyph_part = 0;
+                    int native_hyphen = 0;
+                    if ( word->flags & LTEXT_WORD_CAN_HYPH_BREAK_LINE_AFTER ) {
+                        LVFont * fnt = (LVFont *)srcline->t.font;
+                        if ( fnt ) native_hyphen = fnt->getHyphenWidth();
+                        if ( native_hyphen > glyph_part ) native_hyphen = glyph_part;
+                    }
+                    int base_glyph = glyph_part - native_hyphen;
+                    int scaled_glyph = (int)(((long long)base_glyph * (1000 + m_optimized_line_expansion) + 500) / 1000)
+                            + (int)(((long long)native_hyphen * (1000 + m_optimized_line_expansion) + 500) / 1000);
+                    int new_width = scaled_glyph + native_space;
+                    int shrink_cap = word->width - word->min_width;
+                    if ( shrink_cap < 0 ) shrink_cap = 0;
+                    word->width = new_width;
+                    word->min_width = std::max(0, new_width - shrink_cap);
+                    if ( !m_diag_glyph_widths.empty() )
+                        m_diag_glyph_widths.back() = scaled_glyph;
+                }
                 frmline->width += word->width;
                 firstWord = false;
 
@@ -5535,7 +5580,8 @@ public:
     struct OptimalLineBreak {
         int pos;
         bool hyphenated;
-        OptimalLineBreak(int p, bool h) : pos(p), hyphenated(h) {}
+        int glyph_expansion; // per-mille horizontal glyph scale, 0 = normal
+        OptimalLineBreak(int p, bool h, int e=0) : pos(p), hyphenated(h), glyph_expansion(e) {}
     };
 
     struct OptimalLineTexture {
@@ -5861,6 +5907,73 @@ public:
                             std::vector<int> * result_lsars = NULL,
                             int * result_tail_milli = NULL) {
         (void)weight_profile; // retained in signature for diagnostics callers
+        const char * exp_env = getenv("CR3_KP_GLYPH_EXPANSION");
+        bool want_glyph_expansion = exp_env && atoi(exp_env) != 0;
+        std::vector<int> glyph_levels;
+        if ( want_glyph_expansion ) {
+            const char * lv_env = getenv("CR3_KP_GLYPH_LEVELS");
+            const char * lv_str = (lv_env && *lv_env) ? lv_env
+                    : "-25,0,25";
+            const char * p = lv_str;
+            while ( *p ) {
+                while ( *p == ',' || *p == ' ' || *p == '\t' ) p++;
+                if ( !*p ) break;
+                char * endp = NULL;
+                long v = strtol(p, &endp, 10);
+                if ( endp == p ) break;
+                if ( v >= -100 && v <= 100 )
+                    glyph_levels.push_back((int)v);
+                p = endp;
+                while ( *p && *p != ',' ) p++;
+            }
+            glyph_levels.push_back(0);
+            std::sort(glyph_levels.begin(), glyph_levels.end());
+            glyph_levels.erase(std::unique(glyph_levels.begin(), glyph_levels.end()),
+                               glyph_levels.end());
+            if ( glyph_levels.size() <= 1 )
+                want_glyph_expansion = false;
+        }
+        else {
+            glyph_levels.push_back(0);
+        }
+        const char * glp_env = getenv("CR3_KP_GLYPH_LINE_PENALTY");
+        const int glyph_line_penalty = glp_env ? atoi(glp_env) : 50;
+        const char * gap_env = getenv("CR3_KP_GLYPH_ADJ_PENALTY");
+        const int glyph_adj_penalty = gap_env ? atoi(gap_env) : 2000;
+        const int max_neg_glyph_abs = want_glyph_expansion
+                ? std::max(0, -glyph_levels.front()) : 0;
+        bool expansion_allowed = want_glyph_expansion &&
+                m_kerning_mode == KERNING_MODE_HARFBUZZ;
+        if ( expansion_allowed ) {
+            for ( int i=0; i<m_length; i++ ) {
+                lChar32 c = m_text[i];
+                if ( c == ' ' || c == '\t' || c == '\n' ||
+                        (m_flags[i] & (LCHAR_IS_SPACE|LCHAR_IS_COLLAPSED_SPACE|LCHAR_IS_TO_IGNORE)) )
+                    continue;
+                bool okchar = (c >= 0x20 && c <= 0x024F) ||
+                        (c >= 0x1E00 && c <= 0x1EFF) ||
+                        (c >= 0x2000 && c <= 0x206F) ||
+                        (c >= 0x20A0 && c <= 0x20CF) ||
+                        (c >= 0x2100 && c <= 0x214F) ||
+                        (c >= 0x2190 && c <= 0x22FF) ||
+                        (c >= 0x2C60 && c <= 0x2C7F) ||
+                        (c >= 0xA720 && c <= 0xA7FF);
+                if ( !okchar && !(m_flags[i] & LCHAR_IS_OBJECT) ) {
+                    expansion_allowed = false;
+                    break;
+                }
+                if ( !(m_flags[i] & LCHAR_IS_OBJECT) ) {
+                    src_text_fragment_t * src = m_srcs[i];
+                    if ( src && src->t.font ) {
+                        LVFont * fnt = (LVFont *)src->t.font;
+                        if ( fnt && !fnt->supportsGlyphExpansion() ) {
+                            expansion_allowed = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         const char * dev_env = getenv("CR3_KP_MAX_DEV_WEIGHT");
         double dev_weight = dev_env ? atof(dev_env) : 150000.0;
         const char * steep_env = getenv("CR3_KP_STEEP_WEIGHT");
@@ -5976,6 +6089,7 @@ public:
             bool hyphenated, ragged;
             double z;
             int z_milli, space_dev_mp, tail_milli;
+            int eps_milli, glyph_delta;
             long long base_cost;
         };
         std::vector<KPEdge> edges;
@@ -6077,7 +6191,7 @@ public:
                                 minimum_adjustment, maximum_adjustment,
                                 target_width, ragged_final ? 1 : 0, m_length);
                 }
-                if ( diff < minimum_adjustment ) {
+                if ( ragged_final && diff < minimum_adjustment ) {
                     if ( previous >= 0 ) {
                         if ( first_indent >= following_indent )
                             break;
@@ -6085,99 +6199,149 @@ public:
                     }
                     continue;
                 }
-                bool over_max = diff > maximum_adjustment;
-                if ( over_max && !ragged_final ) {
-                    if ( !allow_emergency_stretch && !force_quality_fallback )
+                if ( !ragged_final && diff < minimum_adjustment ) {
+                    if ( expansion_allowed ) {
+                        int glyph_est = std::max(0, natural_width - natural_space_total);
+                        int max_increase = (int)((long long)glyph_est * max_neg_glyph_abs / 1000);
+                        if ( diff + max_increase < minimum_adjustment ) {
+                            if ( previous >= 0 ) {
+                                if ( first_indent >= following_indent )
+                                    break;
+                                previous = 0;
+                            }
+                            continue;
+                        }
+                    }
+                    else {
+                        if ( previous >= 0 ) {
+                            if ( first_indent >= following_indent )
+                                break;
+                            previous = 0;
+                        }
                         continue;
-                    int emergency = force_quality_fallback
-                            ? target_width
-                            : target_width *
-                                m_pbuffer->justify_emergency_stretch_percent / 100;
-                    emergency_excess = diff - maximum_adjustment;
-                    if ( emergency_excess > emergency )
-                        continue;
-                }
-                // Symmetric log space-ratio metric z=ln(actual/natural space).
-                // Both shrink and stretch are compared on the same scale; the
-                // hard feasibility limits still come from the configured
-                // shrink/stretch percentages and the exact integer gap box.
-                double rho = 1.0;
-                if ( ragged_final ) {
-                    rho = 1.0;
-                }
-                else {
-                    double denom = natural_space_total > 0
-                            ? (double)natural_space_total
-                            : (double)std::max(1, natural_width);
-                    rho = 1.0 + (double)diff / denom;
-                    if ( rho < 0.05 ) rho = 0.05;
-                }
-                double z = std::log(rho);
-                int z_milli = (int)(z * 1000.0 + (z >= 0 ? 0.5 : -0.5));
-                int badness = ragged_final ? 0 :
-                        (int)(100.0 * std::fabs(z) * std::fabs(z) * std::fabs(z) + 0.5);
-                if ( badness > 10000 ) badness = 10000;
-                if ( !force_quality_fallback && !ragged_final &&
-                        badness > tolerance )
-                    continue;
-                int space_dev_mp = space_count > 0
-                        ? (int)((long long)diff * 1000 / space_count) : 0;
-                if ( !ragged_final && !force_quality_fallback &&
-                        max_dev_px > 0 &&
-                        std::abs(space_dev_mp) > (int)(max_dev_px * 1000) )
-                    continue;
-                int tail_milli = ragged_final && target_width > 0
-                        ? (int)((long long)natural_width * 1000 / target_width)
-                        : 1000;
-                // Single-scale additive line cost: no |LSAR|^6 cliff, no
-                // arbitrary first-line x4 distortion. The positive base keeps
-                // paths from gaming the search with extra empty lines.
-                long long line_cost = 100 +
-                        (long long)m_pbuffer->justify_line_penalty * 10;
-                if ( emergency_excess > 0 ) {
-                    long long excess_milli = 1000LL * emergency_excess /
-                            std::max(1, std::max(total_stretch, target_width / 8));
-                    line_cost += 10000 + excess_milli * 20;
-                }
-                if ( cur.hyphenated )
-                    line_cost += (long long)m_pbuffer->justify_hyphen_penalty * 40;
-                if ( cur.flagged && !cur.hyphenated )
-                    line_cost += (long long)m_pbuffer->justify_explicit_hyphen_penalty * 5;
-                if ( !ragged_final && natural_space_total > 0 ) {
-                    double l2 = z * z;
-                    double factor = rho < 0.75 ? 1.5 : 1.0;
-                    line_cost += (long long)(
-                            factor * dev_weight * l2 +
-                            steep_weight * l2 * l2 + 0.5);
-                }
-                if ( ragged_final ) {
-                    int preferred = target_width *
-                            TAIL_MIN_PERCENT / 100;
-                    if ( natural_width < preferred ) {
-                        double deficit = (double)(preferred - natural_width) /
-                                std::max(1, preferred);
-                        line_cost += (long long)(
-                                TAIL_WEIGHT * deficit * deficit + 0.5);
                     }
                 }
-                KPEdge e;
-                e.prev_idx = previous;
-                e.cur_idx = (int)current;
-                e.pos = cur.pos;
-                e.natural_width = natural_width;
-                e.natural_space_total = natural_space_total;
-                e.diff = diff;
-                e.target_width = target_width;
-                e.hyphenated = cur.hyphenated;
-                e.ragged = ragged_final;
-                e.z = ragged_final ? 0.0 : z;
-                e.z_milli = z_milli;
-                e.space_dev_mp = space_dev_mp;
-                e.tail_milli = tail_milli;
-                e.base_cost = line_cost;
-                int id = (int)edges.size();
-                edges.push_back(e);
-                incoming[(int)current].push_back(id);
+                int glyph_sum = std::max(0, natural_width - natural_space_total);
+                int n_eps = (expansion_allowed && !ragged_final && space_count > 0)
+                        ? (int)glyph_levels.size() : 1;
+                for ( int ei=0; ei<n_eps; ei++ ) {
+                    int eps_milli = (n_eps > 1) ? glyph_levels[ei] : 0;
+                    int glyph_delta = (int)(((long long)glyph_sum * eps_milli +
+                            (eps_milli >= 0 ? 500 : -500)) / 1000);
+                    int diff_e = diff - glyph_delta;
+                    int emergency_excess = 0;
+                    if ( dump_edges ) {
+                        const char * df = getenv("CR3_KP_DUMP_FILE");
+                        static FILE * dfp = NULL;
+                        if ( !dfp ) dfp = fopen(df, "a");
+                        if ( dfp )
+                            fprintf(dfp, "E %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+                                    allow_hyphens ? 1 : 0, tolerance,
+                                    previous_pos, cur.pos, cur.hyphenated ? 1 : 0,
+                                    line_start, line_end, natural_width,
+                                    natural_space_total, space_count, diff_e,
+                                    minimum_adjustment, maximum_adjustment,
+                                    target_width, ragged_final ? 1 : 0, m_length,
+                                    eps_milli);
+                    }
+                    if ( diff_e < minimum_adjustment )
+                        continue;
+                    bool over_max = diff_e > maximum_adjustment;
+                    if ( over_max && !ragged_final ) {
+                        if ( eps_milli != 0 ) {
+                            if ( !force_quality_fallback && !allow_emergency_stretch )
+                                continue;
+                        }
+                        else if ( !allow_emergency_stretch && !force_quality_fallback )
+                            continue;
+                        int emergency = force_quality_fallback
+                                ? target_width
+                                : target_width *
+                                    m_pbuffer->justify_emergency_stretch_percent / 100;
+                        emergency_excess = diff_e - maximum_adjustment;
+                        if ( emergency_excess > emergency )
+                            continue;
+                    }
+                    double rho = 1.0;
+                    if ( ragged_final ) {
+                        rho = 1.0;
+                    }
+                    else {
+                        double denom = natural_space_total > 0
+                                ? (double)natural_space_total
+                                : (double)std::max(1, natural_width);
+                        rho = 1.0 + (double)diff_e / denom;
+                        if ( rho < 0.05 ) rho = 0.05;
+                    }
+                    double z = std::log(rho);
+                    int z_milli = (int)(z * 1000.0 + (z >= 0 ? 0.5 : -0.5));
+                    int badness = ragged_final ? 0 :
+                            (int)(100.0 * std::fabs(z) * std::fabs(z) * std::fabs(z) + 0.5);
+                    if ( badness > 10000 ) badness = 10000;
+                    if ( !force_quality_fallback && !ragged_final &&
+                            badness > tolerance )
+                        continue;
+                    int space_dev_mp = space_count > 0
+                            ? (int)((long long)diff_e * 1000 / space_count) : 0;
+                    if ( !ragged_final && !force_quality_fallback &&
+                            max_dev_px > 0 &&
+                            std::abs(space_dev_mp) > (int)(max_dev_px * 1000) )
+                        continue;
+                    int tail_milli = ragged_final && target_width > 0
+                            ? (int)((long long)natural_width * 1000 / target_width)
+                            : 1000;
+                    long long line_cost = 100 +
+                            (long long)m_pbuffer->justify_line_penalty * 10;
+                    if ( emergency_excess > 0 ) {
+                        long long excess_milli = 1000LL * emergency_excess /
+                                std::max(1, std::max(total_stretch, target_width / 8));
+                        line_cost += 10000 + excess_milli * 20;
+                    }
+                    if ( cur.hyphenated )
+                        line_cost += (long long)m_pbuffer->justify_hyphen_penalty * 40;
+                    if ( cur.flagged && !cur.hyphenated )
+                        line_cost += (long long)m_pbuffer->justify_explicit_hyphen_penalty * 5;
+                    if ( !ragged_final && natural_space_total > 0 ) {
+                        double l2 = z * z;
+                        double factor = rho < 0.75 ? 1.5 : 1.0;
+                        line_cost += (long long)(
+                                factor * dev_weight * l2 +
+                                steep_weight * l2 * l2 + 0.5);
+                    }
+                    if ( eps_milli != 0 ) {
+                        line_cost += (long long)glyph_line_penalty * std::abs(eps_milli);
+                    }
+                    if ( ragged_final ) {
+                        int preferred = target_width *
+                                TAIL_MIN_PERCENT / 100;
+                        if ( natural_width < preferred ) {
+                            double deficit = (double)(preferred - natural_width) /
+                                    std::max(1, preferred);
+                            line_cost += (long long)(
+                                    TAIL_WEIGHT * deficit * deficit + 0.5);
+                        }
+                    }
+                    KPEdge e;
+                    e.prev_idx = previous;
+                    e.cur_idx = (int)current;
+                    e.pos = cur.pos;
+                    e.natural_width = natural_width;
+                    e.natural_space_total = natural_space_total;
+                    e.diff = diff_e;
+                    e.target_width = target_width;
+                    e.hyphenated = cur.hyphenated;
+                    e.ragged = ragged_final;
+                    e.z = ragged_final ? 0.0 : z;
+                    e.z_milli = z_milli;
+                    e.space_dev_mp = space_dev_mp;
+                    e.tail_milli = tail_milli;
+                    e.eps_milli = eps_milli;
+                    e.glyph_delta = glyph_delta;
+                    e.base_cost = line_cost;
+                    int id = (int)edges.size();
+                    edges.push_back(e);
+                    incoming[(int)current].push_back(id);
+                }
             }
         }
         if ( edges.empty() )
@@ -6347,6 +6511,9 @@ public:
                                         adj_steep_weight * dz2 * dz2 + 0.5);
                                 if ( e.hyphenated && p.hyphenated )
                                     trans += m_pbuffer->justify_double_hyphen_demerits;
+                                int de = std::abs(e.eps_milli - p.eps_milli);
+                                if ( de > 0 && glyph_adj_penalty > 0 )
+                                    trans += (long long)glyph_adj_penalty * de * de / 100;
                             }
                             else if ( p.hyphenated ) {
                                 trans += (long long)m_pbuffer->justify_final_hyphen_demerits * 5;
@@ -6423,16 +6590,33 @@ public:
                              double & maxadj, double & win3, double & drift,
                              double & maxabs, double & tailpen, double & arms,
                              double & rms, double & outside,
-                             int & hyphens, int & maxhyphrun) {
+                             int & hyphens, int & maxhyphrun,
+                             double & epsbar, double & epspen, int & epschanges) {
             std::vector<double> zs;
             hyphens = 0; maxhyphrun = 0;
             int run = 0;
+            epsbar = epspen = 0.0; epschanges = 0;
+            int prev_eps = 0; bool have_prev_eps = false;
             for ( size_t i=0; i<path.size(); i++ ) {
                 const KPEdge & e = edges[path[i]];
                 if ( e.hyphenated ) { hyphens++; run++; maxhyphrun = std::max(maxhyphrun, run); }
                 else run = 0;
-                if ( !e.ragged ) zs.push_back(e.z);
+                if ( !e.ragged ) {
+                    zs.push_back(e.z);
+                    epsbar += std::abs(e.eps_milli) / 1000.0;
+                    epspen += (double)glyph_line_penalty * std::abs(e.eps_milli);
+                    if ( have_prev_eps ) {
+                        int de = std::abs(e.eps_milli - prev_eps);
+                        if ( de > 0 ) {
+                            epschanges++;
+                            epspen += (double)glyph_adj_penalty * de * de / 100.0;
+                        }
+                    }
+                    prev_eps = e.eps_milli;
+                    have_prev_eps = true;
+                }
             }
+            if ( zs.size() > 0 ) epsbar /= zs.size();
             maxadj = win3 = drift = maxabs = arms = rms = outside = 0.0;
             tailpen = 0.0;
             const KPEdge & last = edges[path.back()];
@@ -6512,11 +6696,13 @@ public:
         if ( candidatesPaths.empty() )
             return false;
         double baseMa,baseW3,baseDr,baseX,baseTail,baseArms,baseRms,baseOut;
-        int baseHyph=0,baseRun=0;
-        pathScore(pSmoothInf,baseMa,baseW3,baseDr,baseX,baseTail,baseArms,baseRms,baseOut,baseHyph,baseRun);
+        double baseEpsBar=0,baseEpsPen=0;
+        int baseHyph=0,baseRun=0,baseEpsChg=0;
+        pathScore(pSmoothInf,baseMa,baseW3,baseDr,baseX,baseTail,baseArms,baseRms,baseOut,
+                  baseHyph,baseRun,baseEpsBar,baseEpsPen,baseEpsChg);
         auto passesGuard = [&](const std::vector<int> & p) {
-            double ma,w3,dr,x,tail,arms,rms,out; int hy,run;
-            pathScore(p,ma,w3,dr,x,tail,arms,rms,out,hy,run);
+            double ma,w3,dr,x,tail,arms,rms,out,ebar,epen; int hy,run,echg;
+            pathScore(p,ma,w3,dr,x,tail,arms,rms,out,hy,run,ebar,epen,echg);
             return ma <= baseMa + 1e-4 &&
                    rms <= baseRms + 0.020 &&
                    out <= baseOut + 0.020 &&
@@ -6525,21 +6711,23 @@ public:
                    x <= baseX + 0.020 &&
                    tail <= baseTail + 0.020 &&
                    arms <= baseArms + 0.060 &&
+                   epen <= baseEpsPen + 30000.0 &&
                    hy <= baseHyph + 2;
         };
         std::vector<int> chosen = pSmoothInf;
         for ( size_t i=1; i<candidatesPaths.size(); i++ ) {
             if ( !passesGuard(candidatesPaths[i]) )
                 continue;
-            double a1,a2,a3,a4,a5,a6,a7,a8; int ah,ar;
-            double b1,b2,b3,b4,b5,b6,b7,b8; int bh,br;
-            pathScore(candidatesPaths[i],a1,a2,a3,a4,a5,a6,a7,a8,ah,ar);
-            pathScore(chosen,b1,b2,b3,b4,b5,b6,b7,b8,bh,br);
+            double a1,a2,a3,a4,a5,a6,a7,a8,a9,a10; int ah,ar,ae;
+            double b1,b2,b3,b4,b5,b6,b7,b8,b9,b10; int bh,br,be;
+            pathScore(candidatesPaths[i],a1,a2,a3,a4,a5,a6,a7,a8,ah,ar,a9,a10,ae);
+            pathScore(chosen,b1,b2,b3,b4,b5,b6,b7,b8,bh,br,b9,b10,be);
             bool better = false;
             if ( std::fabs(a1-b1) > 1e-6 ) better = a1 < b1;
             else if ( std::fabs(a3-b3) > 1e-6 ) better = a3 < b3;
             else if ( std::fabs(a2-b2) > 1e-6 ) better = a2 < b2;
             else if ( std::fabs(a4-b4) > 1e-6 ) better = a4 < b4;
+            else if ( std::fabs(a10-b10) > 1e-6 ) better = a10 < b10;
             else if ( std::fabs(a5-b5) > 1e-6 ) better = a5 < b5;
             else if ( std::fabs(a6-b6) > 1e-6 ) better = a6 < b6;
             else if ( ah != bh ) better = ah < bh;
@@ -6550,7 +6738,7 @@ public:
         zs_out.reserve(chosen.size());
         for ( size_t i=0; i<chosen.size(); i++ ) {
             const KPEdge & e = edges[chosen[i]];
-            result.push_back(OptimalLineBreak(e.pos, e.hyphenated));
+            result.push_back(OptimalLineBreak(e.pos, e.hyphenated, e.eps_milli));
             zs_out.push_back(e.ragged ? 0 : e.z_milli);
         }
         if ( result_cost )
@@ -6687,6 +6875,7 @@ public:
         m_using_optimal_breaks = true;
         m_using_optimized_spacing = true;
         for ( size_t i=0; i<breaks.size(); i++ ) {
+            m_optimized_line_expansion = breaks[i].glyph_expansion;
             int x = m_indent_current;
             if ( !m_indent_first_line_done ) {
                 m_indent_first_line_done = true;
@@ -6706,6 +6895,7 @@ public:
         }
         m_using_optimal_breaks = false;
         m_using_optimized_spacing = false;
+        m_optimized_line_expansion = 0;
         bool success = pos >= m_length;
         if ( success )
             m_optimize_eligible_failed = false;
@@ -8538,6 +8728,12 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                         w = word->_top_to_baseline;
                         h = ((lUInt32)word->_baseline_to_bottom << 16) |
                                 (lUInt16)distributed_tracking_points;
+                    }
+                    if ( frmline->glyph_expansion != 0 &&
+                            !(word->flags & (LTEXT_WORD_IS_IMAGE|LTEXT_WORD_IS_INLINE_BOX|
+                                              LTEXT_WORD_IS_PAD|LTEXT_WORD_IS_CJK)) ) {
+                        drawFlags |= LFNT_HINT_GLYPH_EXPANSION;
+                        h = (int)frmline->glyph_expansion;
                     }
                     font->DrawTextString(
                         buf,
