@@ -5860,9 +5860,9 @@ public:
         const int CLASS_MAX = 15;
         const int CLASS_COUNT = CLASS_MAX - CLASS_MIN + 1;
         const char * max_dev_px_env = getenv("CR3_KP_MAX_DEV_PX");
-        double max_dev_px = max_dev_px_env ? atof(max_dev_px_env) : 2.0;
+        double max_dev_px = max_dev_px_env ? atof(max_dev_px_env) : 6.0;
         const char * max_adj_px_env = getenv("CR3_KP_MAX_ADJ_PX");
-        double max_adj_px = max_adj_px_env ? atof(max_adj_px_env) : 2.0;
+        double max_adj_px = max_adj_px_env ? atof(max_adj_px_env) : 6.0;
         std::vector<OptimalBreakCandidate> candidates;
         candidates.reserve(m_length / 2 + 8);
         for ( int i=0; i<m_length; i++ ) {
