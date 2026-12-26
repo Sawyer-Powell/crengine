@@ -465,6 +465,13 @@ public:
     int  m_indent_after_first_line;
     int  m_indent_current;
     int  m_specified_para_dir;
+    // Optional layout diagnostics (enabled only via CR3_KP_STATS_PATH)
+    std::vector<int> m_diag_glyph_widths;
+    std::vector<int> m_diag_natural_spaces;
+    int m_diag_para_index;
+    int m_diag_line_index;
+    int m_diag_current_para;
+    int m_diag_usable_width;
     #if (USE_FRIBIDI==1)
         // Bidi/RTL support
         FriBidiCharType *    m_bidi_ctypes;
@@ -538,6 +545,10 @@ public:
         m_cjk_prev_line_added_space_div = 0;
         m_cjk_prev_line_added_space_mod = 0;
         m_specified_para_dir = REND_DIRECTION_UNSET;
+        m_diag_para_index = 0;
+        m_diag_line_index = 0;
+        m_diag_current_para = 0;
+        m_diag_usable_width = 0;
         #if (USE_FRIBIDI==1)
             m_bidi_ctypes = NULL;
             m_bidi_btypes = NULL;
@@ -3050,6 +3061,129 @@ public:
         return applied;
     }
 
+    void emitLineDiagnostics( formatted_line_t * frmline, int alignment,
+                              bool first, bool last, int para_align ) {
+        const char * path = getenv("CR3_KP_STATS_PATH");
+        if ( !path || !*path )
+            return;
+        if ( frmline->word_count < 1 )
+            return;
+        if ( (int)m_diag_glyph_widths.size() != (int)frmline->word_count )
+            return;
+        static FILE * fp = NULL;
+        static const char * opened_path = NULL;
+        if ( !fp || !opened_path || strcmp(opened_path, path) != 0 ) {
+            if ( fp )
+                fclose(fp);
+            fp = fopen(path, "a");
+            opened_path = path;
+            if ( !fp )
+                return;
+        }
+        // Compute per-word distributed tracking (if any) from the scratch
+        // metadata populated by applyDistributedTracking()/Draw().
+        int tracking_points_total = 0;
+        int tracking_requested = 0;
+        int tracking_words = 0;
+        for ( int i=0; i<(int)frmline->word_count; i++ ) {
+            formatted_word_t * w = &frmline->words[i];
+            if ( w->flags & LTEXT_WORD_HAS_DISTRIBUTED_TRACKING ) {
+                int pts = w->distinct_glyphs > 1 ? w->distinct_glyphs - 1 : 0;
+                if ( pts > 0 ) {
+                    tracking_words++;
+                    tracking_points_total += pts;
+                    if ( tracking_words == 1 )
+                        tracking_requested = w->_top_to_baseline;
+                }
+            }
+        }
+        fprintf(fp, "{\"mode\":%d,\"para\":%d,\"line\":%d,\"first\":%d,"
+                    "\"last\":%d,\"align\":%d,\"para_align\":%d,"
+                    "\"usable_width\":%d,\"word_count\":%d,"
+                    "\"line_width\":%d,\"natural_spaces\":[",
+                m_pbuffer->line_breaking_mode, m_diag_current_para,
+                m_diag_line_index, first ? 1 : 0, last ? 1 : 0,
+                alignment, para_align, m_diag_usable_width,
+                (int)frmline->word_count, (int)frmline->width);
+        bool first_gap = true;
+        int natural_total = 0;
+        int actual_total = 0;
+        for ( int i=0; i<(int)frmline->word_count-1; i++ ) {
+            if ( m_diag_natural_spaces[i] <= 0 )
+                continue;
+            formatted_word_t * w = &frmline->words[i];
+            formatted_word_t * nw = &frmline->words[i+1];
+            int raw_gap = (int)nw->x - (int)w->x - m_diag_glyph_widths[i];
+            // Subtract this word's share of line-wide distributed tracking so
+            // the space gap remains comparable across modes.
+            int track_here = 0;
+            if ( tracking_points_total > 0 && tracking_words > 0 &&
+                    (w->flags & LTEXT_WORD_HAS_DISTRIBUTED_TRACKING) ) {
+                int pts = w->distinct_glyphs > 1 ? w->distinct_glyphs - 1 : 0;
+                int done = w->_baseline_to_bottom;
+                track_here = tracking_requested * (done + pts) /
+                        tracking_points_total - tracking_requested * done /
+                        tracking_points_total;
+            }
+            int gap = raw_gap - track_here;
+            if ( !first_gap ) fprintf(fp, ",");
+            first_gap = false;
+            fprintf(fp, "%d", m_diag_natural_spaces[i]);
+            natural_total += m_diag_natural_spaces[i];
+            actual_total += gap;
+        }
+        fprintf(fp, "],\"actual_spaces\":[");
+        first_gap = true;
+        for ( int i=0; i<(int)frmline->word_count-1; i++ ) {
+            if ( m_diag_natural_spaces[i] <= 0 )
+                continue;
+            formatted_word_t * w = &frmline->words[i];
+            formatted_word_t * nw = &frmline->words[i+1];
+            int raw_gap = (int)nw->x - (int)w->x - m_diag_glyph_widths[i];
+            int track_here = 0;
+            if ( tracking_points_total > 0 && tracking_words > 0 &&
+                    (w->flags & LTEXT_WORD_HAS_DISTRIBUTED_TRACKING) ) {
+                int pts = w->distinct_glyphs > 1 ? w->distinct_glyphs - 1 : 0;
+                int done = w->_baseline_to_bottom;
+                track_here = tracking_requested * (done + pts) /
+                        tracking_points_total - tracking_requested * done /
+                        tracking_points_total;
+            }
+            int gap = raw_gap - track_here;
+            if ( !first_gap ) fprintf(fp, ",");
+            first_gap = false;
+            fprintf(fp, "%d", gap);
+        }
+        // Text: ASCII-printable approximation for inspection only.
+        fprintf(fp, "],\"text\":\"");
+        // addLine's start/end are not passed here; derive from word bounds.
+        for ( int i=0; i<(int)frmline->word_count; i++ ) {
+            formatted_word_t * w = &frmline->words[i];
+            if ( w->flags & (LTEXT_WORD_IS_IMAGE|LTEXT_WORD_IS_INLINE_BOX|LTEXT_WORD_IS_PAD) )
+                continue;
+            src_text_fragment_t * src = &m_pbuffer->srctext[w->src_text_index];
+            if ( !src || !src->t.text )
+                continue;
+            for ( int j=0; j<(int)w->t.len; j++ ) {
+                lChar32 c = src->t.text[w->t.start + j];
+                if ( c >= 32 && c < 127 && c != '"' && c != '\\' )
+                    fputc((int)c, fp);
+                else if ( c == ' ' || c == '\t' || c == '\n' )
+                    fputc(' ', fp);
+                else if ( c >= 128 )
+                    fputc('?', fp);
+            }
+            if ( i + 1 < (int)frmline->word_count )
+                fputc(' ', fp);
+        }
+        fprintf(fp, "\",\"natural_total\":%d,\"actual_total\":%d,"
+                    "\"tracking_px\":%d,\"tracking_words\":%d,"
+                    "\"tracking_points\":%d}\n",
+                natural_total, actual_total, tracking_requested,
+                tracking_words, tracking_points_total);
+        fflush(fp);
+    }
+
     void alignLine( formatted_line_t * frmline, int alignment, int rightIndent=0,
                     bool hasInlineBoxes=false, bool first=false ) {
         // Fetch current line x offset and max width
@@ -3059,6 +3193,7 @@ public:
 
         // (frmline->x may be different from x_offset when non-zero text-indent)
         int usable_width = width - (frmline->x - x_offset) - rightIndent; // remove both sides indents
+        m_diag_usable_width = usable_width;
         int extra_width = usable_width - frmline->width;
 
         // Try to correct glyphs overlap at text node boundaries (no need to do this for words inside a
@@ -3699,6 +3834,9 @@ public:
         int usable_left_overflow;
         int usable_right_overflow;
         getCurrentLineUsableOverflows(usable_left_overflow, usable_right_overflow);
+
+        m_diag_glyph_widths.clear();
+        m_diag_natural_spaces.clear();
 
         // Find out text alignment to ensure for this line
         int align = para->flags & LTEXT_FLAG_NEWLINE;
@@ -4540,6 +4678,28 @@ public:
                         word->t.len = m_charindex[i-1] + 1 - m_charindex[wstart];
                     }
 
+                    // Record natural glyph/space widths for optional layout diagnostics.
+                    {
+                        int last_nonspace = i - 1;
+                        while ( last_nonspace >= wstart &&
+                                (m_flags[last_nonspace] & LCHAR_IS_SPACE) )
+                            last_nonspace--;
+                        int glyph_w = 0;
+                        if ( last_nonspace >= wstart )
+                            glyph_w = m_widths[last_nonspace] -
+                                    (wstart > 0 ? m_widths[wstart-1] : 0);
+                        int space_w = 0;
+                        if ( i - 1 > last_nonspace ) {
+                            int base = last_nonspace >= wstart
+                                    ? m_widths[last_nonspace]
+                                    : (wstart > 0 ? m_widths[wstart-1] : 0);
+                            space_w = m_widths[i-1] - base;
+                            if ( space_w < 0 )
+                                space_w = 0;
+                        }
+                        m_diag_glyph_widths.push_back(glyph_w);
+                        m_diag_natural_spaces.push_back(space_w);
+                    }
                     // Flag word that are the start of a link (for in-page footnotes)
                     if ( word->t.start==srcline->t.offset && srcline->flags & LTEXT_IS_LINK ) {
                         word->flags |= LTEXT_WORD_IS_LINK_START;
@@ -5206,7 +5366,10 @@ public:
         if ( !light_formatting ) {
             // Fix up words position and width to ensure requested alignment and indent
             alignLine( frmline, align, rightIndent, hasInlineBoxes, first );
+            emitLineDiagnostics( frmline, align, first, last,
+                    para->flags & LTEXT_FLAG_NEWLINE );
         }
+        m_diag_line_index++;
 
         if ( initial_letter_word_index >= 0 ) {
             // This has to done after alignLine() has possibly repositionned its inline-box.
@@ -5479,25 +5642,33 @@ public:
         }
     }
 
-    int optimalLineFitness(int diff, int capacity) {
+    int optimalLineFitnessForSpace(int diff, int natural_space_total) {
         if ( diff == 0 )
             return 1;
-        double ratio = capacity > 0 ? (double)diff / (double)capacity : 2.0;
-        if ( ratio < -0.5 )
-            return 0; // tight
-        if ( ratio <= 0.5 )
-            return 1; // normal
-        if ( ratio <= 1.0 )
-            return 2; // loose
-        return 3; // very loose
+        double reference = natural_space_total > 0
+                ? (double)natural_space_total : 1.0;
+        double ratio = (double)diff / reference;
+        if ( ratio < -0.25 )
+            return 0;
+        if ( ratio <= 0.25 )
+            return 1;
+        if ( ratio <= 0.60 )
+            return 2;
+        return 3;
     }
 
-    int optimalLineBadness(int diff, int capacity) {
+    // Badness based on the actual word-space deviation from natural width,
+    // not normalised by the configured stretch/shrink limits. Widening the
+    // feasibility limits must not make large spacing deviations look cheap.
+    int optimalLineBadnessForSpace(int diff, int natural_space_total,
+                                   int fallback_capacity) {
         if ( diff == 0 )
             return 0;
-        if ( capacity <= 0 )
-            return 10000;
-        double ratio = (double)(diff < 0 ? -diff : diff) / (double)capacity;
+        int reference = natural_space_total > 0
+                ? natural_space_total / 2 : fallback_capacity;
+        if ( reference < 1 )
+            reference = 1;
+        double ratio = (double)(diff < 0 ? -diff : diff) / (double)reference;
         int badness = (int)(100.0 * ratio * ratio * ratio + 0.5);
         return badness < 10000 ? badness : 10000;
     }
@@ -5869,13 +6040,16 @@ public:
                         continue;
                     capacity = std::max(capacity,
                             maximum_adjustment + emergency);
-                    badness = optimalLineBadness(diff, capacity);
+                    badness = optimalLineBadnessForSpace(
+                            diff, natural_space_total, capacity);
                 }
                 else {
-                    badness = optimalLineBadness(diff, capacity);
+                    badness = optimalLineBadnessForSpace(
+                            diff, natural_space_total, capacity);
                 }
                 int fitness = ragged_final && diff >= 0
-                        ? 1 : optimalLineFitness(diff, capacity);
+                        ? 1 : optimalLineFitnessForSpace(
+                                diff, natural_space_total);
                 if ( !force_quality_fallback && !ragged_final &&
                         badness > tolerance )
                     continue;
@@ -5887,10 +6061,13 @@ public:
                 int final_common_space_width = 0;
                 int final_tracking_adjustment = 0;
                 if ( !ragged_final && natural_width > 0 ) {
+                    // Mirror applyOptimizedJustification()'s integer
+                    // word-space choice and tracking remainder exactly.
                     int space_adjustment = 0;
+                    int target_space = 0;
                     if ( space_count > 0 ) {
                         int desired_space_total = natural_space_total + diff;
-                        int target_space = (desired_space_total +
+                        target_space = (desired_space_total +
                                 space_count / 2) / space_count;
                         target_space = std::max(1, target_space);
                         int minimum_common_space =
@@ -5901,32 +6078,39 @@ public:
                                  maximum_space_adjustment) / space_count;
                         target_space = std::max(minimum_common_space,
                                 std::min(maximum_common_space, target_space));
-                        space_adjustment =
-                                target_space * space_count -
+                        int predicted = target_space * space_count -
                                 natural_space_total;
+                        int tracking_stretch_capacity =
+                                natural_width *
+                                m_pbuffer->justify_tracking_stretch_percent / 100;
+                        if ( predicted + tracking_stretch_capacity < diff ) {
+                            int raise_by = (diff - predicted -
+                                    tracking_stretch_capacity + space_count - 1) /
+                                    space_count;
+                            target_space += raise_by;
+                            predicted = target_space * space_count -
+                                    natural_space_total;
+                            int tracking_shrink_capacity =
+                                    natural_width *
+                                    m_pbuffer->justify_tracking_shrink_percent / 100;
+                            if ( predicted - diff > tracking_shrink_capacity ) {
+                                target_space = std::max(1, target_space - 1);
+                                predicted = target_space * space_count -
+                                        natural_space_total;
+                            }
+                        }
+                        space_adjustment = predicted;
                     }
                     int tracking_adjustment = diff - space_adjustment;
-                    if ( tracking_adjustment > tracking_stretch &&
-                            (force_quality_fallback ||
-                             emergency_excess > 0 ||
-                             m_pbuffer->justify_tracking_stretch_percent == 0) ) {
-                        if ( space_count == 0 )
-                            continue;
-                        // Mirror applyOptimizedJustification(): put the part
-                        // beyond configured positive tracking capacity into
-                        // equal word spaces, including on the forced pass.
-                        int raise_by = (tracking_adjustment - tracking_stretch +
-                                space_count - 1) / space_count;
-                        space_adjustment += raise_by * space_count;
-                        tracking_adjustment = diff - space_adjustment;
+                    if ( tracking_adjustment > 0 &&
+                            m_pbuffer->justify_tracking_stretch_percent == 0 ) {
+                        // Renderer returns the word-space-only result and
+                        // accepts a slightly short line when tracking
+                        // expansion is disabled.
+                        tracking_adjustment = 0;
                     }
-                    if ( tracking_adjustment > tracking_stretch ||
-                            -tracking_adjustment > tracking_shrink )
-                        continue;
                     if ( space_count > 0 )
-                        final_common_space_width =
-                                (natural_space_total + space_adjustment) /
-                                space_count;
+                        final_common_space_width = target_space;
                     if ( space_count > 0 && natural_space_total > 0 ) {
                         long long scaled =
                                 (long long)space_adjustment * 10000;
@@ -6174,12 +6358,8 @@ public:
         else if ( !buildOptimalBreaks(para, breaks, true,
                     m_pbuffer->justify_tolerance, true, false,
                     &hyphenation) ) {
-            // If even the bounded emergency-stretch pass cannot produce a
-            // valid paragraph-wide path, let processParagraph() use the
-            // legacy greedy formatter for this paragraph. The previous
-            // unlimited "force quality" fallback could over-stretch word
-            // spaces far beyond the configured limits (e.g. 60-80px gaps),
-            // which is worse than falling back to greedy line breaks.
+            // No bounded paragraph-wide path: fall back to legacy greedy
+            // rather than expanding word gaps beyond configured limits.
             return false;
         }
 
@@ -6212,6 +6392,9 @@ public:
     {
         TR("processParagraph(%d, %d)", start, end);
         m_mark_greedy_fallback = false;
+        static int diag_para_counter = 0;
+        m_diag_current_para = diag_para_counter++;
+        m_diag_line_index = 0;
 
         // ensure buffer size is ok for paragraph
         allocate( start, end );
