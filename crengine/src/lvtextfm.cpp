@@ -5856,13 +5856,17 @@ public:
         double grad_scale = grad_env ? atof(grad_env) : 1.0;
         const char * grad_mode_env = getenv("CR3_KP_GRAD_MODE");
         int grad_mode = grad_mode_env ? atoi(grad_mode_env) : 2; // 1 linear, 2 quadratic
+        const char * steep_env = getenv("CR3_KP_STEEP_WEIGHT");
+        double steep_weight = steep_env ? atof(steep_env) : 20000.0;
+        const char * adjsteep_env = getenv("CR3_KP_ADJ_STEEP_WEIGHT");
+        double adj_steep_weight = adjsteep_env ? atof(adjsteep_env) : 100000.0;
         const int CLASS_MIN = -10;
         const int CLASS_MAX = 15;
         const int CLASS_COUNT = CLASS_MAX - CLASS_MIN + 1;
         const char * max_dev_px_env = getenv("CR3_KP_MAX_DEV_PX");
-        double max_dev_px = max_dev_px_env ? atof(max_dev_px_env) : 6.0;
+        double max_dev_px = max_dev_px_env ? atof(max_dev_px_env) : 0.0;
         const char * max_adj_px_env = getenv("CR3_KP_MAX_ADJ_PX");
-        double max_adj_px = max_adj_px_env ? atof(max_adj_px_env) : 6.0;
+        double max_adj_px = max_adj_px_env ? atof(max_adj_px_env) : 0.0;
         std::vector<OptimalBreakCandidate> candidates;
         candidates.reserve(m_length / 2 + 8);
         for ( int i=0; i<m_length; i++ ) {
@@ -6219,9 +6223,12 @@ public:
                             emergency_excess / std::max(1, total_stretch);
                     line_cost += concentration * concentration;
                 }
-                if ( !ragged_final && natural_space_total > 0 && dev_weight > 0 ) {
-                    // Explicit max-line-deviation penalty on |LSAR|^2.
-                    line_cost += (long long)(dev_weight * lsar * lsar + 0.5);
+                if ( !ragged_final && natural_space_total > 0 &&
+                        (dev_weight > 0 || steep_weight > 0) ) {
+                    // Soft/steep max-line-deviation penalty on |LSAR|^2 and ^4.
+                    double l2 = lsar * lsar;
+                    line_cost += (long long)(
+                            dev_weight * l2 + steep_weight * l2 * l2 + 0.5);
                 }
                 if ( ragged_final ) {
                     int preferred = target_width *
@@ -6299,6 +6306,13 @@ public:
                             if ( d > ad )
                                 d = ad;
                             total += (long long)(d + 0.5);
+                        }
+                        // Continuous steep soft penalty on the worst local
+                        // LSAR jump (not clamped, independent of class bins).
+                        if ( adj_steep_weight > 0 ) {
+                            double ld = lsar - last_lsar_milli[prior_state] / 1000.0;
+                            total += (long long)(
+                                    adj_steep_weight * ld * ld * ld * ld + 0.5);
                         }
                         size_t state = current*CLASS_COUNT + fitness;
                         // Texture penalties are non-negative. If the TeX and
@@ -6521,14 +6535,6 @@ public:
 
         if ( tryOptimizedParagraph(para, preFormattedOnly, isLastPara) )
             return;
-        bool left_align_fallback = m_optimize_eligible_failed;
-        lUInt32 saved_para_flags = 0;
-        if ( left_align_fallback ) {
-            saved_para_flags = para->flags;
-            m_diag_para_align_override = para->flags & LTEXT_FLAG_NEWLINE;
-            para->flags = (para->flags & ~LTEXT_FLAG_NEWLINE) | LTEXT_ALIGN_LEFT;
-        }
-
         // Mark only paragraphs that were intended for optimized justified
         // breaking but had to use the legacy greedy formatter (unsupported
         // structure or a physically impossible optimized path). The first
@@ -7250,8 +7256,6 @@ public:
             }
         }
         m_using_optimized_spacing = false;
-        if ( left_align_fallback )
-            para->flags = saved_para_flags;
     }
 
     void processEmbeddedBlock( int idx )
