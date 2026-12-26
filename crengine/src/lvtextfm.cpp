@@ -472,6 +472,8 @@ public:
     int m_diag_line_index;
     int m_diag_current_para;
     int m_diag_usable_width;
+    bool m_diag_line_from_hyphenation;
+    bool m_diag_line_ends_hyphenated;
     #if (USE_FRIBIDI==1)
         // Bidi/RTL support
         FriBidiCharType *    m_bidi_ctypes;
@@ -549,6 +551,8 @@ public:
         m_diag_line_index = 0;
         m_diag_current_para = 0;
         m_diag_usable_width = 0;
+        m_diag_line_from_hyphenation = false;
+        m_diag_line_ends_hyphenated = false;
         #if (USE_FRIBIDI==1)
             m_bidi_ctypes = NULL;
             m_bidi_btypes = NULL;
@@ -2970,6 +2974,50 @@ public:
         return total;
     }
 
+    int applyDistributedWordSpacing(formatted_line_t * frmline,
+                                    int total_adjustment)
+    {
+        int spaces = 0;
+        int natural_total = 0;
+        for ( int i=0; i<(int)frmline->word_count-1; i++ ) {
+            formatted_word_t * word = &frmline->words[i];
+            if ( word->flags & LTEXT_WORD_CAN_ADD_SPACE_AFTER ) {
+                spaces++;
+                natural_total += getNaturalWordSpaceWidth(word);
+            }
+        }
+        if ( spaces == 0 )
+            return 0;
+        int desired_total = natural_total + total_adjustment;
+        if ( desired_total < spaces )
+            desired_total = spaces;
+        int base = desired_total / spaces;
+        int rem = desired_total - base * spaces;
+        int idx = 0;
+        int shift_x = 0;
+        int total = 0;
+        for ( int i=0; i<(int)frmline->word_count; i++ ) {
+            formatted_word_t * word = &frmline->words[i];
+            word->x += shift_x;
+            if ( i < (int)frmline->word_count - 1 &&
+                    (word->flags & LTEXT_WORD_CAN_ADD_SPACE_AFTER) ) {
+                // Spread the sub-pixel remainder over word gaps as at most
+                // one extra pixel per gap instead of using letter tracking.
+                int before = idx * rem / spaces;
+                int after = (idx + 1) * rem / spaces;
+                int target_width = base + (after - before);
+                int delta = target_width - getNaturalWordSpaceWidth(word);
+                word->width += delta;
+                word->min_width += delta;
+                shift_x += delta;
+                total += delta;
+                idx++;
+            }
+        }
+        frmline->width += total;
+        return total;
+    }
+
     int applyOptimizedJustification(formatted_line_t * frmline,
                                     int extra_width,
                                     bool optical_word_spacing)
@@ -2995,18 +3043,20 @@ public:
                     natural + stretch);
         }
         if ( spaces == 0 ) {
-            // A positive limit of zero is a direction invariant, not merely
-            // a planner preference. With no word gaps available, leave the
-            // line short instead of silently expanding letters.
-            if ( extra_width > 0 &&
-                    m_pbuffer->justify_tracking_stretch_percent == 0 )
-                return 0;
+            // No word gaps available (rare inline fragments): permit
+            // distributed tracking as an emergency fallback so the line can
+            // still be justified.
             return applyDistributedTracking(frmline, extra_width);
         }
 
-        // Pick one absolute space width. The closest integer target keeps the
-        // residual microtracking minimal. Configured word-space bounds are
-        // respected whenever all spaces have a common feasible interval.
+        if ( !optical_word_spacing ) {
+            // Mode 1: keep letter tracking at zero and spread the integer
+            // remainder over word spaces (each gap differs by at most 1 px).
+            return applyDistributedWordSpacing(frmline, extra_width);
+        }
+
+        // Mode 2 optical spacing: pick one absolute space width; residual
+        // goes through distributed tracking.
         int desired_space_total = natural_space_total + extra_width;
         int target_space = (desired_space_total + spaces / 2) / spaces;
         target_space = std::max(1, target_space);
@@ -3080,6 +3130,8 @@ public:
             if ( !fp )
                 return;
         }
+        const char * page_env = getenv("CR3_KP_STATS_PAGE");
+        int diag_page = page_env ? atoi(page_env) : 0;
         // Compute per-word distributed tracking (if any) from the scratch
         // metadata populated by applyDistributedTracking()/Draw().
         int tracking_points_total = 0;
@@ -3097,13 +3149,18 @@ public:
                 }
             }
         }
-        fprintf(fp, "{\"mode\":%d,\"para\":%d,\"line\":%d,\"first\":%d,"
-                    "\"last\":%d,\"align\":%d,\"para_align\":%d,"
-                    "\"usable_width\":%d,\"word_count\":%d,"
-                    "\"line_width\":%d,\"natural_spaces\":[",
-                m_pbuffer->line_breaking_mode, m_diag_current_para,
-                m_diag_line_index, first ? 1 : 0, last ? 1 : 0,
-                alignment, para_align, m_diag_usable_width,
+        fprintf(fp, "{\"mode\":%d,\"page\":%d,\"para\":%d,\"line\":%d,"
+                    "\"first\":%d,\"last\":%d,\"align\":%d,"
+                    "\"para_align\":%d,\"usable_width\":%d,"
+                    "\"from_hyphenation\":%d,\"ends_hyphenated\":%d,"
+                    "\"word_count\":%d,\"line_width\":%d,"
+                    "\"natural_spaces\":[",
+                m_pbuffer->line_breaking_mode, diag_page,
+                m_diag_current_para, m_diag_line_index,
+                first ? 1 : 0, last ? 1 : 0, alignment, para_align,
+                m_diag_usable_width,
+                m_diag_line_from_hyphenation ? 1 : 0,
+                m_diag_line_ends_hyphenated ? 1 : 0,
                 (int)frmline->word_count, (int)frmline->width);
         bool first_gap = true;
         int natural_total = 0;
@@ -3134,6 +3191,7 @@ public:
         }
         fprintf(fp, "],\"actual_spaces\":[");
         first_gap = true;
+        std::vector<int> space_centers;
         for ( int i=0; i<(int)frmline->word_count-1; i++ ) {
             if ( m_diag_natural_spaces[i] <= 0 )
                 continue;
@@ -3153,6 +3211,13 @@ public:
             if ( !first_gap ) fprintf(fp, ",");
             first_gap = false;
             fprintf(fp, "%d", gap);
+            space_centers.push_back((int)w->x + m_diag_glyph_widths[i] +
+                    raw_gap / 2);
+        }
+        fprintf(fp, "],\"space_centers\":[");
+        for ( size_t ci=0; ci<space_centers.size(); ci++ ) {
+            if ( ci ) fprintf(fp, ",");
+            fprintf(fp, "%d", space_centers[ci]);
         }
         // Text: ASCII-printable approximation for inspection only.
         fprintf(fp, "],\"text\":\"");
@@ -5366,6 +5431,12 @@ public:
         if ( !light_formatting ) {
             // Fix up words position and width to ensure requested alignment and indent
             alignLine( frmline, align, rightIndent, hasInlineBoxes, first );
+            m_diag_line_ends_hyphenated = false;
+            if ( frmline->word_count > 0 ) {
+                formatted_word_t * lastw = &frmline->words[frmline->word_count-1];
+                if ( lastw->flags & LTEXT_WORD_CAN_HYPH_BREAK_LINE_AFTER )
+                    m_diag_line_ends_hyphenated = true;
+            }
             emitLineDiagnostics( frmline, align, first, last,
                     para->flags & LTEXT_FLAG_NEWLINE );
         }
@@ -6061,57 +6132,16 @@ public:
                 int final_common_space_width = 0;
                 int final_tracking_adjustment = 0;
                 if ( !ragged_final && natural_width > 0 ) {
-                    // Mirror applyOptimizedJustification()'s integer
-                    // word-space choice and tracking remainder exactly.
+                    // Mode 1 spreads the exact integer word-space remainder
+                    // over gaps (at most 1px difference per gap) and uses no
+                    // letter tracking. With no word gaps, tracking remains an
+                    // emergency fallback.
                     int space_adjustment = 0;
-                    int target_space = 0;
+                    int tracking_adjustment = 0;
                     if ( space_count > 0 ) {
-                        int desired_space_total = natural_space_total + diff;
-                        target_space = (desired_space_total +
-                                space_count / 2) / space_count;
-                        target_space = std::max(1, target_space);
-                        int minimum_common_space =
-                                (natural_space_total +
-                                 minimum_space_adjustment) / space_count;
-                        int maximum_common_space =
-                                (natural_space_total +
-                                 maximum_space_adjustment) / space_count;
-                        target_space = std::max(minimum_common_space,
-                                std::min(maximum_common_space, target_space));
-                        int predicted = target_space * space_count -
-                                natural_space_total;
-                        int tracking_stretch_capacity =
-                                natural_width *
-                                m_pbuffer->justify_tracking_stretch_percent / 100;
-                        if ( predicted + tracking_stretch_capacity < diff ) {
-                            int raise_by = (diff - predicted -
-                                    tracking_stretch_capacity + space_count - 1) /
-                                    space_count;
-                            target_space += raise_by;
-                            predicted = target_space * space_count -
-                                    natural_space_total;
-                            int tracking_shrink_capacity =
-                                    natural_width *
-                                    m_pbuffer->justify_tracking_shrink_percent / 100;
-                            if ( predicted - diff > tracking_shrink_capacity ) {
-                                target_space = std::max(1, target_space - 1);
-                                predicted = target_space * space_count -
-                                        natural_space_total;
-                            }
-                        }
-                        space_adjustment = predicted;
-                    }
-                    int tracking_adjustment = diff - space_adjustment;
-                    if ( tracking_adjustment > 0 &&
-                            m_pbuffer->justify_tracking_stretch_percent == 0 ) {
-                        // Renderer returns the word-space-only result and
-                        // accepts a slightly short line when tracking
-                        // expansion is disabled.
-                        tracking_adjustment = 0;
-                    }
-                    if ( space_count > 0 )
-                        final_common_space_width = target_space;
-                    if ( space_count > 0 && natural_space_total > 0 ) {
+                        space_adjustment = diff;
+                        final_common_space_width =
+                                (natural_space_total + diff) / space_count;
                         long long scaled =
                                 (long long)space_adjustment * 10000;
                         if ( scaled >= 0 )
@@ -6122,6 +6152,9 @@ public:
                             word_space_basis_points =
                                     (int)((scaled - natural_space_total / 2) /
                                           natural_space_total);
+                    }
+                    else {
+                        tracking_adjustment = diff;
                     }
                     final_tracking_adjustment = tracking_adjustment;
                     long long scaled = (long long)tracking_adjustment * 10000;
@@ -6167,6 +6200,20 @@ public:
                         line_cost += SHORT_FINAL_LINE_DEMERITS + 5000 +
                                 (long long)5000 * deficit /
                                     std::max(1, preferred);
+                    }
+                    // Penalize a hyphenated word fragment at the start of the
+                    // paragraph's last line; this avoids e.g. "in-deed" leaving
+                    // a very short final line when a clean word-boundary break
+                    // is feasible.
+                    if ( previous >= 0 && candidates[previous].hyphenated ) {
+                        // Strongly avoid hyphenating into a very short final
+                        // line when a non-hyphenated ending is feasible.
+                        if ( natural_width * 100 < target_width * 55 )
+                            line_cost += SHORT_FINAL_LINE_DEMERITS;
+                        if ( m_pbuffer->justify_final_hyphen_demerits > 0 )
+                            line_cost += (long long)
+                                    m_pbuffer->justify_final_hyphen_demerits *
+                                    1000;
                     }
                 }
                 std::vector<int> line_gap_centers;
@@ -6376,6 +6423,8 @@ public:
             lUInt16 saved_flags = m_flags[wrap_pos];
             if ( breaks[i].hyphenated )
                 m_flags[wrap_pos] |= LCHAR_ALLOW_HYPH_WRAP_AFTER;
+            m_diag_line_from_hyphenation =
+                    (i > 0 && breaks[i-1].hyphenated);
             addLine(pos, wrap_pos + 1, x, para, pos == 0,
                     wrap_pos >= m_length-1, preFormattedOnly, isLastPara,
                     m_has_inline_boxes);
@@ -7116,6 +7165,7 @@ public:
 
             // Best position to end this line found.
             bool hasInlineBoxes = firstInlineBoxPos >= 0 && firstInlineBoxPos < endp;
+            m_diag_line_from_hyphenation = false;
             addLine(pos, endp, x, para, pos==0, wrapPos>=m_length-1, preFormattedOnly, isLastPara, hasInlineBoxes);
             pos = wrapPos + 1; // start of next line
 
