@@ -2803,6 +2803,13 @@ public:
     /// align line: add or reduce widths of spaces to achieve desired text alignment
     int applyDistributedTracking(formatted_line_t * frmline, int requested_width)
     {
+        if ( requested_width < 0 &&
+                m_pbuffer->justify_tracking_shrink_percent == 0 )
+            return 0;
+        if ( requested_width > 0 &&
+                m_pbuffer->justify_tracking_stretch_percent == 0 )
+            return 0;
+
         // Keep Max + = 0 a renderer-level invariant. Planner and word-space
         // rounding should normally have removed any positive remainder, but
         // no future fallback path may turn one into expanded letters.
@@ -6129,6 +6136,12 @@ public:
                     lsar = stretch_total > 0
                             ? (double)diff / (double)stretch_total : 2.0;
                 int badness;
+                if ( ragged_final ) {
+                    // Ragged final lines do not consume justification
+                    // stretch/shrink; never let their residual feed LSAR or
+                    // adjacent-line penalties.
+                    lsar = 0.0;
+                }
                 if ( ragged_final && diff >= 0 ) {
                     badness = 0;
                 }
@@ -6291,7 +6304,7 @@ public:
                         int previous_class = prior_fitness + CLASS_MIN;
                         int class_delta = std::abs(raw_fitness_class -
                                 previous_class);
-                        if ( class_delta > 0 ) {
+                        if ( !ragged_final && class_delta > 0 ) {
                             double ad = (double)m_pbuffer->justify_adjacent_demerits *
                                     grad_scale;
                             double d = 0.0;
@@ -6309,7 +6322,7 @@ public:
                         }
                         // Continuous steep soft penalty on the worst local
                         // LSAR jump (not clamped, independent of class bins).
-                        if ( adj_steep_weight > 0 ) {
+                        if ( !ragged_final && adj_steep_weight > 0 ) {
                             double ld = lsar - last_lsar_milli[prior_state] / 1000.0;
                             total += (long long)(
                                     adj_steep_weight * ld * ld * ld * ld + 0.5);
