@@ -79,6 +79,26 @@ extern "C" void creKPStatsSnapshot(double * out) {
     out[5] = n ? v[n/2] : 0.0;
     out[6] = (double)n;
 }
+static int cre_kp_min_space_floor_percent() {
+    const char * rs = getenv("CR3_KP_MIN_SPACE_RATIO");
+    const char * ps = getenv("CR3_KP_MIN_SPACE_PERCENT");
+    double pct = 80.0; // default 0.80 floor; configurable
+    if ( rs && *rs ) {
+        double v = atof(rs);
+        pct = (v <= 1.0) ? v * 100.0 : v;
+    }
+    else if ( ps && *ps ) {
+        pct = atof(ps);
+    }
+    if ( pct < 5.0 ) pct = 5.0;
+    if ( pct > 100.0 ) pct = 100.0;
+    return (int)(pct + 0.5);
+}
+static int cre_kp_space_floor_width(int natural_width, int floor_percent) {
+    int w = (natural_width * floor_percent + 99) / 100; // ceil
+    return std::max(1, w);
+}
+
 
 #define SPACE_WIDTH_SCALE_PERCENT 100
 #define MIN_SPACE_CONDENSING_PERCENT 50
@@ -3014,10 +3034,14 @@ public:
             int before = roundedDivision(cumulative, spaces);
             cumulative += padding_sum - (long long)padding * spaces;
             int after = roundedDivision(cumulative, spaces);
+            int natural_space = getNaturalWordSpaceWidth(word);
             int optical_space_width = std::max(1,
                     target_space_width + after - before);
-            int delta = optical_space_width -
-                    getNaturalWordSpaceWidth(word);
+            int floor_width = cre_kp_space_floor_width(natural_space,
+                    cre_kp_min_space_floor_percent());
+            if ( optical_space_width < floor_width )
+                optical_space_width = floor_width;
+            int delta = optical_space_width - natural_space;
             word->width += delta;
             word->min_width += delta;
             shift_x += delta;
@@ -3032,11 +3056,15 @@ public:
     {
         int spaces = 0;
         int natural_total = 0;
+        int floor_total = 0;
+        int floor_pct = cre_kp_min_space_floor_percent();
         for ( int i=0; i<(int)frmline->word_count-1; i++ ) {
             formatted_word_t * word = &frmline->words[i];
             if ( word->flags & LTEXT_WORD_CAN_ADD_SPACE_AFTER ) {
                 spaces++;
-                natural_total += getNaturalWordSpaceWidth(word);
+                int natural = getNaturalWordSpaceWidth(word);
+                natural_total += natural;
+                floor_total += cre_kp_space_floor_width(natural, floor_pct);
             }
         }
         if ( spaces == 0 )
@@ -3044,6 +3072,8 @@ public:
         int desired_total = natural_total + total_adjustment;
         if ( desired_total < spaces )
             desired_total = spaces;
+        if ( desired_total < floor_total )
+            desired_total = floor_total;
         int base = desired_total / spaces;
         int rem = desired_total - base * spaces;
         int idx = 0;
@@ -3058,8 +3088,12 @@ public:
                 // one extra pixel per gap instead of using letter tracking.
                 int before = idx * rem / spaces;
                 int after = (idx + 1) * rem / spaces;
+                int natural = getNaturalWordSpaceWidth(word);
                 int target_width = base + (after - before);
-                int delta = target_width - getNaturalWordSpaceWidth(word);
+                int floor_width = cre_kp_space_floor_width(natural, floor_pct);
+                if ( target_width < floor_width )
+                    target_width = floor_width;
+                int delta = target_width - natural;
                 word->width += delta;
                 word->min_width += delta;
                 shift_x += delta;
@@ -3090,8 +3124,10 @@ public:
                     natural * m_pbuffer->justify_space_shrink_percent / 100);
             int stretch = natural *
                     m_pbuffer->justify_space_stretch_percent / 100;
+            int floor_width = cre_kp_space_floor_width(natural,
+                    cre_kp_min_space_floor_percent());
             min_common_space = std::max(min_common_space,
-                    natural - shrink);
+                    std::max(natural - shrink, floor_width));
             max_common_space = std::min(max_common_space,
                     natural + stretch);
         }
@@ -3207,7 +3243,7 @@ public:
                     "\"para_align\":%d,\"usable_width\":%d,"
                     "\"from_hyphenation\":%d,\"ends_hyphenated\":%d,"
                     "\"word_count\":%d,\"line_width\":%d,"
-                    "\"glyph_expansion\":%d,"
+                    "\"glyph_expansion\":%d,\"greedy_fallback\":%d,"
                     "\"natural_spaces\":[",
                 m_pbuffer->line_breaking_mode, diag_page,
                 m_diag_current_para, m_diag_line_index,
@@ -3216,7 +3252,8 @@ public:
                 m_diag_line_from_hyphenation ? 1 : 0,
                 m_diag_line_ends_hyphenated ? 1 : 0,
                 (int)frmline->word_count, (int)frmline->width,
-                (int)frmline->glyph_expansion);
+                (int)frmline->glyph_expansion,
+                (frmline->flags & LTEXT_LINE_GREEDY_FALLBACK) ? 1 : 0);
         bool first_gap = true;
         int natural_total = 0;
         int actual_total = 0;
@@ -5948,6 +5985,7 @@ public:
                             int * result_tail_milli = NULL) {
         (void)weight_profile; // retained in signature for diagnostics callers
         g_cre_kp_build_calls++;
+        const int min_space_floor_pct = cre_kp_min_space_floor_percent();
         const char * exp_env = getenv("CR3_KP_GLYPH_EXPANSION");
         bool want_glyph_expansion = exp_env && atoi(exp_env) != 0;
         std::vector<int> glyph_levels;
@@ -6083,8 +6121,10 @@ public:
                         width * m_pbuffer->justify_space_shrink_percent / 100);
                 int stretch = width *
                         m_pbuffer->justify_space_stretch_percent / 100;
+                int floor_width = cre_kp_space_floor_width(width,
+                        min_space_floor_pct);
                 minimum_space_max_tree[capacity_tree_size+i] =
-                        width - shrink;
+                        std::max(width - shrink, floor_width);
                 maximum_space_min_tree[capacity_tree_size+i] =
                         width + stretch;
             }
@@ -6287,6 +6327,11 @@ public:
                     }
                     if ( diff_e < minimum_adjustment )
                         continue;
+                    if ( !ragged_final && natural_space_total > 0 ) {
+                        if ( 100LL * (natural_space_total + diff_e) <
+                                (long long)min_space_floor_pct * natural_space_total )
+                            continue;
+                    }
                     bool over_max = diff_e > maximum_adjustment;
                     if ( over_max && !ragged_final ) {
                         if ( eps_milli != 0 ) {
