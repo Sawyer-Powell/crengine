@@ -6173,13 +6173,13 @@ public:
         }
         else if ( !buildOptimalBreaks(para, breaks, true,
                     m_pbuffer->justify_tolerance, true, false,
-                    &hyphenation) &&
-                // Supported paragraphs stay on the paragraph-wide formatter
-                // even when user limits are too strict to produce a normal
-                // path. Greedy remains only for structurally unsupported or
-                // physically impossible content.
-                !buildOptimalBreaks(para, breaks, true, 10000, true, true,
                     &hyphenation) ) {
+            // If even the bounded emergency-stretch pass cannot produce a
+            // valid paragraph-wide path, let processParagraph() use the
+            // legacy greedy formatter for this paragraph. The previous
+            // unlimited "force quality" fallback could over-stretch word
+            // spaces far beyond the configured limits (e.g. 60-80px gaps),
+            // which is worse than falling back to greedy line breaks.
             return false;
         }
 
@@ -6249,7 +6249,7 @@ public:
         // Mark only paragraphs that were intended for optimized justified
         // breaking but had to use the legacy greedy formatter (unsupported
         // structure or a physically impossible optimized path). The first
-        // greedy line carries the bit so Draw() can show one unobtrusive dot.
+        // greedy line carries the bit as a diagnostic marker.
         m_mark_greedy_fallback = m_pbuffer->line_breaking_mode == 1 &&
                 (para->flags & LTEXT_FLAG_NEWLINE) == LTEXT_ALIGN_WIDTH &&
                 !(para->flags & LTEXT_LEGACY_RENDERING);
@@ -7829,21 +7829,6 @@ void LFormattedText::Draw( LVDrawBuf * buf, int x, int y, ldomMarkedRangeList * 
                 }
             }
 #endif
-
-            if ( frmline->flags & LTEXT_LINE_GREEDY_FALLBACK ) {
-                // A tiny square just before the first-line text indent marks
-                // an optimized paragraph that actually used greedy fallback.
-                // With no indent it sits in the left margin and may be clipped,
-                // which is preferable to covering the first glyph.
-                const int marker_size = 3;
-                int marker_x = x + frmline->x - marker_size - 2;
-                if ( frmline->flags & LTEXT_LINE_PARA_IS_RTL )
-                    marker_x = x + frmline->x + frmline->width + 2;
-                int marker_y = line_y + frmline->baseline - marker_size;
-                buf->FillRect(marker_x, marker_y,
-                        marker_x + marker_size, marker_y + marker_size,
-                        buf->GetTextColor());
-            }
 
             int text_decoration_back_gap;
             lUInt16 lastWordSrcIndex;
