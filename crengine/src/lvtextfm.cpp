@@ -5987,7 +5987,7 @@ public:
         // If all endings are short (for example with a 100% preference), the
         // common tier cancels and the ordinary TeX costs still choose between
         // them. This prevents a smoother middle from buying a one-word widow.
-        const long long SHORT_FINAL_LINE_DEMERITS = 1LL << 40;
+        const long long SHORT_FINAL_LINE_DEMERITS = 1LL << 20;
 
         int regular_width = getCurrentLineWidth();
         double river_sigma = std::max(1.0,
