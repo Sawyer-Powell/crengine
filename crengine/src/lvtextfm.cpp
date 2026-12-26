@@ -5858,25 +5858,15 @@ public:
                             const std::vector<bool> * hyphenation,
                             long long * result_cost = NULL,
                             int weight_profile = 0,
-                            std::vector<int> * result_lsars = NULL) {
+                            std::vector<int> * result_lsars = NULL,
+                            int * result_tail_milli = NULL) {
+        (void)weight_profile; // retained in signature for diagnostics callers
         const char * dev_env = getenv("CR3_KP_MAX_DEV_WEIGHT");
-        double dev_weight = dev_env ? atof(dev_env) : 50000.0;
-        const char * grad_env = getenv("CR3_KP_GRAD_SCALE");
-        double grad_scale = grad_env ? atof(grad_env) : 1.0;
-        const char * grad_mode_env = getenv("CR3_KP_GRAD_MODE");
-        int grad_mode = grad_mode_env ? atoi(grad_mode_env) : 2; // 1 linear, 2 quadratic
+        double dev_weight = dev_env ? atof(dev_env) : 150000.0;
         const char * steep_env = getenv("CR3_KP_STEEP_WEIGHT");
-        double steep_weight = steep_env ? atof(steep_env) : 20000.0;
+        double steep_weight = steep_env ? atof(steep_env) : 60000.0;
         const char * adjsteep_env = getenv("CR3_KP_ADJ_STEEP_WEIGHT");
-        double adj_steep_weight = adjsteep_env ? atof(adjsteep_env) : 100000.0;
-        if ( weight_profile == 1 ) {
-            // Minimax/regional-drift candidate schedule: much steeper
-            // deviation and adjacent penalties.
-            dev_weight *= 10.0;
-            steep_weight *= 25.0;
-            adj_steep_weight *= 20.0;
-            grad_scale *= 2.0;
-        }
+        double adj_steep_weight = adjsteep_env ? atof(adjsteep_env) : 300000.0;
         bool dump_edges = false;
         {
             const char * df = getenv("CR3_KP_DUMP_FILE");
@@ -5889,9 +5879,6 @@ public:
                         dump_edges = false;
             }
         }
-        const int CLASS_MIN = -10;
-        const int CLASS_MAX = 15;
-        const int CLASS_COUNT = CLASS_MAX - CLASS_MIN + 1;
         const char * max_dev_px_env = getenv("CR3_KP_MAX_DEV_PX");
         double max_dev_px = max_dev_px_env ? atof(max_dev_px_env) : 0.0;
         const char * max_adj_px_env = getenv("CR3_KP_MAX_ADJ_PX");
@@ -5919,10 +5906,6 @@ public:
         if ( candidates.empty() )
             return false;
 
-        // The renderer gives every adjustable word gap one absolute width.
-        // Keep the sum of natural widths and the intersection of all allowed
-        // absolute-width intervals so the planner models that exact operation,
-        // rather than merely applying the same delta to unlike natural spaces.
         std::vector<int> space_count_prefix(m_length + 1, 0);
         std::vector<int> space_width_prefix(m_length + 1, 0);
         int capacity_tree_size = 1;
@@ -5985,62 +5968,32 @@ public:
             return value;
         };
 
-        const long long INF = std::numeric_limits<long long>::max() / 8;
-        size_t state_count = candidates.size() * CLASS_COUNT;
-        std::vector<long long> cost(state_count, INF);
-        std::vector<int> previous_candidate(state_count, -2);
-        std::vector<int> previous_fitness(state_count, -1);
-        std::vector<int> last_tracking_basis_points(state_count, 0);
-        std::vector<int> last_lsar_milli(state_count, 0);
-        std::vector<int> last_space_dev_mp(state_count, 0);
-        std::vector<int> last_ink_density_basis_points(state_count, 0);
-        std::vector<int> last_common_space_width(state_count, 0);
-        std::vector<std::vector<int> > last_gap_centers(state_count);
-        // The raw 30/30/10 transition penalty spans 0..700000. Scale it to
-        // the same useful order of magnitude as TeX line demerits: a visible
-        // texture improvement can decide between similarly sound lines, but
-        // cannot buy a path made from grossly bad or emergency-stretched
-        // lines. Equal word spacing is the missing 30% and is already a hard
-        // invariant of every edge admitted to this graph.
-        const int TEXTURE_SEARCH_DIVISOR = 100;
-        // Falling below the configured ending minimum is a paragraph-level
-        // quality class, not a small texture trade-off. Give every such path
-        // the same dominant tier cost, then retain the graded deficit below.
-        // If all endings are short (for example with a 100% preference), the
-        // common tier cancels and the ordinary TeX costs still choose between
-        // them. This prevents a smoother middle from buying a one-word widow.
-        const long long SHORT_FINAL_LINE_DEMERITS = 1LL << 20;
-
-        int regular_width = getCurrentLineWidth();
-        double river_sigma = std::max(1.0,
-                m_pbuffer->strut_height * 0.35);
-        double river_divisor = 2.0 * river_sigma * river_sigma;
-        int river_kernel_limit = (int)std::ceil(4.0 * river_sigma);
-        std::vector<int> river_gaussian_kernel(river_kernel_limit + 1);
-        // exp(-d^2/divisor) has the recurrence q^(d^2), with the
-        // step multiplier advancing by q^2. One transcendental call per
-        // graph is substantially cheaper than one per integer distance.
-        double river_value = 1.0;
-        double river_step = std::exp(-1.0 / river_divisor);
-        double river_step_multiplier = river_step * river_step;
-        for ( int distance=0; distance<=river_kernel_limit; distance++ ) {
-            river_gaussian_kernel[distance] =
-                    (int)(10000.0 * river_value + 0.5);
-            river_value *= river_step;
-            river_step *= river_step_multiplier;
-        }
+        struct KPEdge {
+            int prev_idx, cur_idx;
+            int pos;
+            int natural_width, natural_space_total, diff;
+            int target_width;
+            bool hyphenated, ragged;
+            double z;
+            int z_milli, space_dev_mp, tail_milli;
+            long long base_cost;
+        };
+        std::vector<KPEdge> edges;
+        edges.reserve(candidates.size() * 8 + 32);
+        const int n_nodes = (int)candidates.size();
+        std::vector<std::vector<int> > incoming(n_nodes);
         int first_indent = m_indent_current;
         int following_indent = m_indent_first_line_done ? m_indent_current
                                                         : m_indent_after_first_line;
-        bool if_not_first = para->flags & LTEXT_LAST_LINE_IF_NOT_FIRST;
         int last_align = (para->flags >> LTEXT_LAST_LINE_ALIGN_SHIFT) & LTEXT_FLAG_NEWLINE;
+        bool if_not_first = para->flags & LTEXT_LAST_LINE_IF_NOT_FIRST;
+        int regular_width = getCurrentLineWidth();
+        const double TAIL_WEIGHT = 900000.0;
+        const int TAIL_MIN_PERCENT = std::max(50,
+                m_pbuffer->justify_last_line_min_percent);
 
         for ( size_t current=0; current<candidates.size(); current++ ) {
             const OptimalBreakCandidate & cur = candidates[current];
-            // Visit starts from nearest to farthest. Once a line is wider
-            // than its complete space + tracking contraction capacity, every
-            // earlier non-first start is wider still, so the remaining
-            // quadratic tail cannot contribute an edge to the graph.
             for ( int previous=(int)current-1; previous>=-1; previous-- ) {
                 int previous_pos = previous >= 0 ? candidates[previous].pos : -1;
                 if ( previous_pos >= cur.pos )
@@ -6060,8 +6013,6 @@ public:
                     if ( font )
                         natural_width += font->getHyphenWidth();
                 }
-                // Account for the exact left/right punctuation (or hyphen)
-                // overhang that addLine() will apply while rendering.
                 natural_width -= getOptimalHangingWidth(
                         line_start, capacity_end - 1, cur.hyphenated);
 
@@ -6077,7 +6028,7 @@ public:
                         (!if_not_first || previous >= 0);
                 bool ragged_final = final_line && !last_line_justified;
                 if ( ragged_final && diff < 0 )
-                    continue; // A left-aligned final line is never condensed.
+                    continue;
                 int space_count = space_count_prefix[capacity_end] -
                                   space_count_prefix[line_start];
                 int natural_space_total = 0;
@@ -6091,12 +6042,6 @@ public:
                     int maximum_common_space = rangeMinimum(
                             maximum_space_min_tree, line_start, capacity_end);
                     if ( minimum_common_space > maximum_common_space ) {
-                        // Integer rasterisation can make nominally identical
-                        // spaces differ by a pixel (and mixed fonts can differ
-                        // more). Uniform visible gaps are the hard invariant:
-                        // collapse a disjoint configured interval to the
-                        // nearest common natural width and use tracking for
-                        // the remaining line-width correction.
                         int normalized_space = (natural_space_total +
                                 space_count / 2) / space_count;
                         minimum_common_space = std::max(1, normalized_space);
@@ -6115,13 +6060,9 @@ public:
                         ? natural_width * tracking_shrink_percent / 100 : 0;
                 int tracking_stretch = m_kerning_mode == KERNING_MODE_HARFBUZZ
                         ? natural_width * m_pbuffer->justify_tracking_stretch_percent / 100 : 0;
-                int minimum_adjustment = minimum_space_adjustment -
-                                         tracking_shrink;
-                int maximum_adjustment = maximum_space_adjustment +
-                                         tracking_stretch;
-                int total_shrink = std::max(0, -minimum_adjustment);
+                int minimum_adjustment = minimum_space_adjustment - tracking_shrink;
+                int maximum_adjustment = maximum_space_adjustment + tracking_stretch;
                 int total_stretch = std::max(0, maximum_adjustment);
-                int capacity = diff < 0 ? total_shrink : total_stretch;
                 int emergency_excess = 0;
                 if ( dump_edges ) {
                     const char * df = getenv("CR3_KP_DUMP_FILE");
@@ -6138,49 +6079,16 @@ public:
                 }
                 if ( diff < minimum_adjustment ) {
                     if ( previous >= 0 ) {
-                        // A usual positive first-line indent only narrows that
-                        // line further, so it cannot restore feasibility. A
-                        // negative hanging indent is wider: skip directly to
-                        // its distinct first-line case before stopping.
                         if ( first_indent >= following_indent )
                             break;
                         previous = 0;
                     }
                     continue;
                 }
-                if ( diff > maximum_adjustment && !ragged_final &&
-                        total_stretch == 0 &&
-                        !allow_emergency_stretch )
-                    continue;
-                if ( diff > maximum_adjustment && !ragged_final &&
-                        !allow_emergency_stretch )
-                    continue;
-
-                // LSAR: signed fraction of allowed shrink (-) or stretch (+)
-                // consumed by this line (Verna, DocEng 2025). Badness and
-                // fitness follow the TeX/Knuth-Plass definition.
-                int shrink_total = natural_space_total *
-                        m_pbuffer->justify_space_shrink_percent / 100;
-                int stretch_total = natural_space_total *
-                        m_pbuffer->justify_space_stretch_percent / 100;
-                double lsar = 0.0;
-                if ( diff < 0 )
-                    lsar = shrink_total > 0
-                            ? (double)diff / (double)shrink_total : -2.0;
-                else
-                    lsar = stretch_total > 0
-                            ? (double)diff / (double)stretch_total : 2.0;
-                int badness;
-                if ( ragged_final ) {
-                    // Ragged final lines do not consume justification
-                    // stretch/shrink; never let their residual feed LSAR or
-                    // adjacent-line penalties.
-                    lsar = 0.0;
-                }
-                if ( ragged_final && diff >= 0 ) {
-                    badness = 0;
-                }
-                else if ( diff > maximum_adjustment ) {
+                bool over_max = diff > maximum_adjustment;
+                if ( over_max && !ragged_final ) {
+                    if ( !allow_emergency_stretch && !force_quality_fallback )
+                        continue;
                     int emergency = force_quality_fallback
                             ? target_width
                             : target_width *
@@ -6188,23 +6096,27 @@ public:
                     emergency_excess = diff - maximum_adjustment;
                     if ( emergency_excess > emergency )
                         continue;
-                    capacity = std::max(capacity,
-                            maximum_adjustment + emergency);
-                    double ar = std::fabs(lsar);
-                    badness = (int)(100.0 * ar * ar * ar + 0.5);
-                    if ( badness > 10000 ) badness = 10000;
+                }
+                // Symmetric log space-ratio metric z=ln(actual/natural space).
+                // Both shrink and stretch are compared on the same scale; the
+                // hard feasibility limits still come from the configured
+                // shrink/stretch percentages and the exact integer gap box.
+                double rho = 1.0;
+                if ( ragged_final ) {
+                    rho = 1.0;
                 }
                 else {
-                    double ar = std::fabs(lsar);
-                    badness = (int)(100.0 * ar * ar * ar + 0.5);
-                    if ( badness > 10000 ) badness = 10000;
+                    double denom = natural_space_total > 0
+                            ? (double)natural_space_total
+                            : (double)std::max(1, natural_width);
+                    rho = 1.0 + (double)diff / denom;
+                    if ( rho < 0.05 ) rho = 0.05;
                 }
-                int raw_fitness_class = (int)std::floor(10.0 * lsar + 0.5);
-                int fitness_class = std::max(CLASS_MIN,
-                        std::min(CLASS_MAX, raw_fitness_class));
-                int fitness = fitness_class - CLASS_MIN;
-                int lsar_milli = (int)(lsar * 1000.0 +
-                        (lsar >= 0 ? 0.5 : -0.5));
+                double z = std::log(rho);
+                int z_milli = (int)(z * 1000.0 + (z >= 0 ? 0.5 : -0.5));
+                int badness = ragged_final ? 0 :
+                        (int)(100.0 * std::fabs(z) * std::fabs(z) * std::fabs(z) + 0.5);
+                if ( badness > 10000 ) badness = 10000;
                 if ( !force_quality_fallback && !ragged_final &&
                         badness > tolerance )
                     continue;
@@ -6214,260 +6126,441 @@ public:
                         max_dev_px > 0 &&
                         std::abs(space_dev_mp) > (int)(max_dev_px * 1000) )
                     continue;
-                // Model the renderer's exact ordering: first choose one
-                // absolute word-space width, then put the integer remainder
-                // into line-wide microtracking.
-                int tracking_basis_points = 0;
-                int final_common_space_width = 0;
-                int final_tracking_adjustment = 0;
-                if ( !ragged_final && natural_width > 0 ) {
-                    // Mode 1 spreads the exact integer word-space remainder
-                    // over gaps (at most 1px difference per gap) and uses no
-                    // letter tracking. With no word gaps, tracking remains an
-                    // emergency fallback.
-                    int space_adjustment = 0;
-                    int tracking_adjustment = 0;
-                    if ( space_count > 0 ) {
-                        space_adjustment = diff;
-                        final_common_space_width =
-                                (natural_space_total + diff) / space_count;
-                    }
-                    else {
-                        tracking_adjustment = diff;
-                    }
-                    final_tracking_adjustment = tracking_adjustment;
-                    long long scaled = (long long)tracking_adjustment * 10000;
-                    if ( scaled >= 0 )
-                        tracking_basis_points =
-                                (int)((scaled + natural_width / 2) /
-                                      natural_width);
-                    else
-                        tracking_basis_points =
-                                (int)((scaled - natural_width / 2) /
-                                      natural_width);
-                }
-                OptimalLineTexture line_texture;
-                if ( !ragged_final ) {
-                    int glyph_advance = std::max(0,
-                            natural_width - natural_space_total);
-                    line_texture.ink_density_basis_points =
-                            (int)((long long)glyph_advance * 10000 /
-                                  target_width);
-                    line_texture.common_space_width =
-                            final_common_space_width;
-                }
-                // Keep TeX feasibility and badness as the sane-path guardrail.
-                // Texture transitions join this cost below, but cannot replace
-                // the positive per-line cost and game the search with many
-                // very short, uniformly empty lines.
-                long long line_cost = (long long)
-                        (m_pbuffer->justify_line_penalty + badness) *
-                        (m_pbuffer->justify_line_penalty + badness);
-                if ( first_line && first_indent != following_indent &&
-                        diff != 0 )
-                    line_cost *= 4;
+                int tail_milli = ragged_final && target_width > 0
+                        ? (int)((long long)natural_width * 1000 / target_width)
+                        : 1000;
+                // Single-scale additive line cost: no |LSAR|^6 cliff, no
+                // arbitrary first-line x4 distortion. The positive base keeps
+                // paths from gaming the search with extra empty lines.
+                long long line_cost = 100 +
+                        (long long)m_pbuffer->justify_line_penalty * 10;
                 if ( emergency_excess > 0 ) {
-                    long long concentration = (long long)20 *
-                            emergency_excess / std::max(1, total_stretch);
-                    line_cost += concentration * concentration;
+                    long long excess_milli = 1000LL * emergency_excess /
+                            std::max(1, std::max(total_stretch, target_width / 8));
+                    line_cost += 10000 + excess_milli * 20;
                 }
-                if ( !ragged_final && natural_space_total > 0 &&
-                        (dev_weight > 0 || steep_weight > 0) ) {
-                    // Soft/steep max-line-deviation penalty on |LSAR|^2 and ^4.
-                    double l2 = lsar * lsar;
+                if ( cur.hyphenated )
+                    line_cost += (long long)m_pbuffer->justify_hyphen_penalty * 40;
+                if ( cur.flagged && !cur.hyphenated )
+                    line_cost += (long long)m_pbuffer->justify_explicit_hyphen_penalty * 5;
+                if ( !ragged_final && natural_space_total > 0 ) {
+                    double l2 = z * z;
+                    double factor = rho < 0.75 ? 1.5 : 1.0;
                     line_cost += (long long)(
-                            dev_weight * l2 + steep_weight * l2 * l2 + 0.5);
+                            factor * dev_weight * l2 +
+                            steep_weight * l2 * l2 + 0.5);
                 }
                 if ( ragged_final ) {
                     int preferred = target_width *
-                            m_pbuffer->justify_last_line_min_percent / 100;
+                            TAIL_MIN_PERCENT / 100;
                     if ( natural_width < preferred ) {
-                        int deficit = preferred - natural_width;
-                        line_cost += SHORT_FINAL_LINE_DEMERITS + 5000 +
-                                (long long)5000 * deficit /
-                                    std::max(1, preferred);
-                    }
-                    // Penalize a hyphenated word fragment at the start of the
-                    // paragraph's last line; this avoids e.g. "in-deed" leaving
-                    // a very short final line when a clean word-boundary break
-                    // is feasible.
-                    if ( previous >= 0 && candidates[previous].hyphenated ) {
-                        // Strongly avoid hyphenating into a very short final
-                        // line when a non-hyphenated ending is feasible.
-                        if ( natural_width * 100 < target_width * 55 )
-                            line_cost += SHORT_FINAL_LINE_DEMERITS;
-                        if ( m_pbuffer->justify_final_hyphen_demerits > 0 )
-                            line_cost += (long long)
-                                    m_pbuffer->justify_final_hyphen_demerits *
-                                    1000;
+                        double deficit = (double)(preferred - natural_width) /
+                                std::max(1, preferred);
+                        line_cost += (long long)(
+                                TAIL_WEIGHT * deficit * deficit + 0.5);
                     }
                 }
-                std::vector<int> line_gap_centers;
-                bool line_gap_centers_ready = false;
-                int prior_first = 0;
-                int prior_last = previous < 0 ? 1 : CLASS_COUNT;
-                for ( int prior_fitness=prior_first;
-                        prior_fitness<prior_last; prior_fitness++ ) {
-                    long long prior_cost = previous < 0
-                            ? 0 : cost[previous*CLASS_COUNT + prior_fitness];
-                    if ( prior_cost == INF )
-                        continue;
-                    bool previous_is_first_line = previous >= 0 &&
-                            previous_candidate[
-                                previous*CLASS_COUNT + prior_fitness] < 0;
-                    if ( !force_quality_fallback && emergency_excess == 0 &&
-                            previous >= 0 &&
-                            !previous_is_first_line &&
-                            !ragged_final &&
-                            m_pbuffer->justify_tracking_delta_max_bp > 0 &&
-                            std::abs(tracking_basis_points -
-                                last_tracking_basis_points[
-                                    previous*CLASS_COUNT + prior_fitness]) >
-                                m_pbuffer->justify_tracking_delta_max_bp )
-                        continue;
-                    long long total = prior_cost + line_cost;
-                    if ( previous >= 0 ) {
-                        size_t prior_state = previous*CLASS_COUNT + prior_fitness;
-                        if ( !force_quality_fallback && !ragged_final &&
-                                max_adj_px > 0 &&
-                                std::abs(space_dev_mp -
-                                    last_space_dev_mp[prior_state]) >
-                                    (int)(max_adj_px * 1000) )
-                            continue;
-                        // Verna gradual adjacent demerits on LSAR class
-                        // differences (10% LSAR slices, quadratic/linear).
-                        int previous_class = prior_fitness + CLASS_MIN;
-                        int class_delta = std::abs(raw_fitness_class -
-                                previous_class);
-                        if ( !ragged_final && class_delta > 0 ) {
-                            double ad = (double)m_pbuffer->justify_adjacent_demerits *
-                                    grad_scale;
-                            double d = 0.0;
-                            bool very_loose = raw_fitness_class > 10 ||
-                                    previous_class > 10;
-                            if ( grad_mode == 1 )
-                                d = ad * class_delta /
-                                        (very_loose ? 5.0 : 10.0);
-                            else
-                                d = ad * class_delta * class_delta /
-                                        (very_loose ? 25.0 : 100.0);
-                            if ( d > ad )
-                                d = ad;
-                            total += (long long)(d + 0.5);
-                        }
-                        // Continuous steep soft penalty on the worst local
-                        // LSAR jump (not clamped, independent of class bins).
-                        if ( !ragged_final && adj_steep_weight > 0 ) {
-                            double ld = lsar - last_lsar_milli[prior_state] / 1000.0;
-                            total += (long long)(
-                                    adj_steep_weight * ld * ld * ld * ld + 0.5);
-                        }
-                        size_t state = current*CLASS_COUNT + fitness;
-                        // Texture penalties are non-negative. If the TeX and
-                        // previously accumulated texture cost has already
-                        // lost this state, river geometry cannot rescue it;
-                        // avoid constructing gap coordinates for that edge.
-                        if ( total >= cost[state] )
-                            continue;
-                        if ( !ragged_final &&
-                                line_texture.ink_density_basis_points > 0 &&
-                                last_ink_density_basis_points[prior_state] > 0 ) {
-                            if ( !line_gap_centers_ready ) {
-                                getOptimalGapCenters(line_start, capacity_end,
-                                        width_before,
-                                        first_line ? first_indent : following_indent,
-                                        final_common_space_width,
-                                        final_tracking_adjustment, natural_width,
-                                        line_gap_centers);
-                                line_gap_centers_ready = true;
-                            }
-                            int colour_penalty = optimalTextureRatioDelta(
-                                    line_texture.ink_density_basis_points,
-                                    last_ink_density_basis_points[prior_state]);
-                            int river_penalty = optimalRiverAlignment(
-                                    line_gap_centers,
-                                    last_gap_centers[prior_state],
-                                    river_gaussian_kernel);
-                            int rhythm_penalty = optimalTextureRatioDelta(
-                                    line_texture.common_space_width,
-                                    last_common_space_width[prior_state]);
-                            // Hyphens intentionally add nothing here. Their
-                            // effect is assessed only through the resulting
-                            // line geometry, exactly like a normal word break.
-                            long long texture_transition =
-                                    (long long)30 * colour_penalty +
-                                    (long long)30 * river_penalty +
-                                    (long long)10 * rhythm_penalty;
-                            total += texture_transition /
-                                    TEXTURE_SEARCH_DIVISOR;
-                        }
-                    }
-                    size_t state = current*CLASS_COUNT + fitness;
-                    if ( total < cost[state] ) {
-                        cost[state] = total;
-                        previous_candidate[state] = previous;
-                        previous_fitness[state] = previous < 0 ? -1 : prior_fitness;
-                        last_tracking_basis_points[state] =
-                                tracking_basis_points;
-                        last_lsar_milli[state] = lsar_milli;
-                        last_space_dev_mp[state] = space_dev_mp;
-                        last_ink_density_basis_points[state] =
-                                line_texture.ink_density_basis_points;
-                        last_common_space_width[state] =
-                                line_texture.common_space_width;
-                        if ( !ragged_final ) {
-                            if ( !line_gap_centers_ready ) {
-                                getOptimalGapCenters(line_start, capacity_end,
-                                        width_before,
-                                        first_line ? first_indent : following_indent,
-                                        final_common_space_width,
-                                        final_tracking_adjustment, natural_width,
-                                        line_gap_centers);
-                                line_gap_centers_ready = true;
-                            }
-                            last_gap_centers[state] = line_gap_centers;
-                        }
-                        else
-                            last_gap_centers[state].clear();
-                    }
-                }
+                KPEdge e;
+                e.prev_idx = previous;
+                e.cur_idx = (int)current;
+                e.pos = cur.pos;
+                e.natural_width = natural_width;
+                e.natural_space_total = natural_space_total;
+                e.diff = diff;
+                e.target_width = target_width;
+                e.hyphenated = cur.hyphenated;
+                e.ragged = ragged_final;
+                e.z = ragged_final ? 0.0 : z;
+                e.z_milli = z_milli;
+                e.space_dev_mp = space_dev_mp;
+                e.tail_milli = tail_milli;
+                e.base_cost = line_cost;
+                int id = (int)edges.size();
+                edges.push_back(e);
+                incoming[(int)current].push_back(id);
             }
         }
-
-        int final_candidate = (int)candidates.size() - 1;
-        int final_fitness = -1;
-        long long final_cost = INF;
-        for ( int fitness=0; fitness<CLASS_COUNT; fitness++ ) {
-            size_t state = final_candidate*CLASS_COUNT + fitness;
-            long long value = cost[state];
-            if ( value < final_cost ) {
-                final_cost = value;
-                final_fitness = fitness;
-            }
-        }
-        if ( final_fitness < 0 )
+        if ( edges.empty() )
             return false;
-        if ( result_cost )
-            *result_cost = final_cost;
 
-        result.clear();
-        std::vector<int> lsars_tmp;
-        int current = final_candidate;
-        int fitness = final_fitness;
-        while ( current >= 0 ) {
-            result.push_back(OptimalLineBreak(candidates[current].pos,
-                                              candidates[current].hyphenated));
-            size_t state = current*CLASS_COUNT + fitness;
-            lsars_tmp.push_back(last_lsar_milli[state]);
-            int next_current = previous_candidate[state];
-            int next_fitness = previous_fitness[state];
-            current = next_current;
-            fitness = next_fitness;
+        const long long INF = std::numeric_limits<long long>::max() / 8;
+
+        // Exact edge-state reachability for bottleneck certificates. State is
+        // the exact edge (hence exact last z); no fitness-class collapsing or
+        // history-dependent river terms violate Bellman optimality.
+        std::vector<char> reach;
+        std::vector<int> pred;
+        std::vector<int> minLines;
+        auto runReach = [&](double A, double Z, int maxLines,
+                           std::vector<int> * out_pred,
+                           std::vector<char> * out_reach,
+                           int * out_final) -> bool {
+            reach.assign(edges.size(), 0);
+            pred.assign(edges.size(), -1);
+            minLines.assign(edges.size(), std::numeric_limits<int>::max() / 4);
+            struct ReachEntry { double z; int lines; int id; };
+            std::vector<std::vector<ReachEntry> > sortedReach(n_nodes);
+            for ( int c=0; c<n_nodes; c++ ) {
+                std::vector<ReachEntry> rlist;
+                for ( size_t k=0; k<incoming[c].size(); k++ ) {
+                    int id = incoming[c][k];
+                    const KPEdge & e = edges[id];
+                    bool ok = false;
+                    int chosen = -1;
+                    int chosenLines = 0;
+                    if ( e.ragged ) {
+                        if ( e.prev_idx < 0 ) {
+                            ok = true;
+                            chosenLines = 1;
+                        }
+                        else {
+                            const auto & sr = sortedReach[e.prev_idx];
+                            for ( size_t si=0; si<sr.size(); si++ ) {
+                                if ( !ok || sr[si].lines < chosenLines ) {
+                                    ok = true;
+                                    chosen = sr[si].id;
+                                    chosenLines = sr[si].lines + 1;
+                                }
+                            }
+                        }
+                    }
+                    else {
+                        if ( std::fabs(e.z) > Z + 1e-12 )
+                            continue;
+                        if ( e.prev_idx < 0 ) {
+                            ok = true;
+                            chosenLines = 1;
+                        }
+                        else {
+                            const auto & sr = sortedReach[e.prev_idx];
+                            if ( !sr.empty() ) {
+                                size_t first = 0, last = sr.size();
+                                if ( A < 1e9 ) {
+                                    double lo = e.z - A - 1e-12;
+                                    double hi = e.z + A + 1e-12;
+                                    first = std::lower_bound(sr.begin(), sr.end(), lo,
+                                            [](const ReachEntry & re, double v) {
+                                                return re.z < v;
+                                            }) - sr.begin();
+                                    while ( first < sr.size() && sr[first].z <= hi ) {
+                                        if ( sr[first].lines < chosenLines || !ok ) {
+                                            ok = true;
+                                            chosen = sr[first].id;
+                                            chosenLines = sr[first].lines + 1;
+                                        }
+                                        first++;
+                                    }
+                                    last = 0; // already scanned
+                                }
+                                if ( A >= 1e9 ) {
+                                    for ( size_t si=0; si<sr.size(); si++ ) {
+                                        if ( !ok || sr[si].lines < chosenLines - 1 ) {
+                                            chosen = sr[si].id;
+                                            chosenLines = sr[si].lines + 1;
+                                            ok = true;
+                                        }
+                                    }
+                                }
+                                (void)last;
+                            }
+                        }
+                    }
+                    if ( ok && (maxLines <= 0 || chosenLines <= maxLines) ) {
+                        reach[id] = 1;
+                        minLines[id] = chosenLines;
+                        pred[id] = chosen;
+                        rlist.push_back(ReachEntry{e.ragged ? 0.0 : e.z, chosenLines, id});
+                    }
+                }
+                std::sort(rlist.begin(), rlist.end(),
+                        [](const ReachEntry & a, const ReachEntry & b) {
+                            if ( a.z != b.z ) return a.z < b.z;
+                            if ( a.lines != b.lines ) return a.lines < b.lines;
+                            return a.id < b.id;
+                        });
+                sortedReach[c] = std::move(rlist);
+            }
+            int chosen_final = -1;
+            int bestFinalLines = std::numeric_limits<int>::max();
+            for ( size_t k=0; k<incoming[n_nodes-1].size(); k++ ) {
+                int id = incoming[n_nodes-1][k];
+                if ( reach[id] && minLines[id] < bestFinalLines ) {
+                    bestFinalLines = minLines[id];
+                    chosen_final = id;
+                }
+            }
+            if ( chosen_final < 0 )
+                return false;
+            if ( out_final ) *out_final = chosen_final;
+            if ( out_pred ) *out_pred = pred;
+            if ( out_reach ) *out_reach = reach;
+            return true;
+        };
+        auto pathFromPred = [&](const std::vector<int> & p, int finalId) {
+            std::vector<int> path;
+            int id = finalId;
+            int guard = 0;
+            while ( id >= 0 && guard++ < (int)edges.size() + 4 ) {
+                path.push_back(id);
+                const KPEdge & e = edges[id];
+                if ( e.prev_idx < 0 )
+                    break;
+                id = p[id];
+            }
+            std::reverse(path.begin(), path.end());
+            return path;
+        };
+
+        auto smoothDP = [&](double A_limit, std::vector<int> & out_path,
+                            long long * out_cost) -> bool {
+            std::vector<long long> dp(edges.size(), INF);
+            std::vector<int> dpPred(edges.size(), -1);
+            for ( int c=0; c<n_nodes; c++ ) {
+                for ( size_t k=0; k<incoming[c].size(); k++ ) {
+                    int id = incoming[c][k];
+                    const KPEdge & e = edges[id];
+                    long long best = INF;
+                    int bestPred = -1;
+                    if ( e.prev_idx < 0 ) {
+                        best = e.base_cost;
+                    }
+                    else {
+                        for ( size_t pk=0; pk<incoming[e.prev_idx].size(); pk++ ) {
+                            int pid = incoming[e.prev_idx][pk];
+                            if ( dp[pid] >= INF ) continue;
+                            const KPEdge & p = edges[pid];
+                            if ( !e.ragged ) {
+                                double dz = e.z - p.z;
+                                if ( std::fabs(dz) > A_limit + 1e-9 )
+                                    continue;
+                                if ( max_adj_px > 0 &&
+                                        std::abs(e.space_dev_mp - p.space_dev_mp) >
+                                        (int)(max_adj_px * 1000) )
+                                    continue;
+                            }
+                            long long trans = 0;
+                            if ( !e.ragged ) {
+                                double dz = e.z - p.z;
+                                double dz2 = dz * dz;
+                                trans += (long long)(
+                                        m_pbuffer->justify_adjacent_demerits * dz2 +
+                                        adj_steep_weight * dz2 * dz2 + 0.5);
+                                if ( e.hyphenated && p.hyphenated )
+                                    trans += m_pbuffer->justify_double_hyphen_demerits;
+                            }
+                            else if ( p.hyphenated ) {
+                                trans += (long long)m_pbuffer->justify_final_hyphen_demerits * 5;
+                                if ( e.natural_width * 100 < e.target_width * 55 )
+                                    trans += (long long)m_pbuffer->justify_final_hyphen_demerits * 10;
+                            }
+                            long long total = dp[pid] + trans;
+                            if ( total < best ) {
+                                best = total;
+                                bestPred = pid;
+                            }
+                        }
+                    }
+                    if ( best < INF ) {
+                        dp[id] = best + e.base_cost;
+                        dpPred[id] = bestPred;
+                    }
+                }
+            }
+            long long finalCost = INF;
+            int finalId = -1;
+            for ( size_t k=0; k<incoming[n_nodes-1].size(); k++ ) {
+                int id = incoming[n_nodes-1][k];
+                if ( dp[id] < finalCost ) {
+                    finalCost = dp[id];
+                    finalId = id;
+                }
+            }
+            if ( finalId < 0 ) return false;
+            out_path = pathFromPred(dpPred, finalId);
+            if ( out_cost ) *out_cost = finalCost;
+            return true;
+        };
+
+        std::vector<int> pSmoothInf;
+        long long costSmoothInf = 0;
+        if ( !smoothDP(1e9, pSmoothInf, &costSmoothInf) )
+            return false;
+        const int lineCap = (int)pSmoothInf.size();
+        double maxAbsZ = 0.0;
+        for ( size_t i=0; i<edges.size(); i++ )
+            if ( !edges[i].ragged )
+                maxAbsZ = std::max(maxAbsZ, std::fabs(edges[i].z));
+        double hiA = std::max(1.0, maxAbsZ * 2.0 + 0.1);
+        int reachGuard = 0;
+        while ( !runReach(hiA, 1e9, lineCap, NULL, NULL, NULL) && reachGuard++ < 12 )
+            hiA *= 2.0;
+        if ( reachGuard > 12 )
+            return false;
+        double loA = 0.0;
+        for ( int it=0; it<34; it++ ) {
+            double mid = 0.5 * (loA + hiA);
+            if ( runReach(mid, 1e9, lineCap, NULL, NULL, NULL) )
+                hiA = mid;
+            else
+                loA = mid;
         }
-        std::reverse(result.begin(), result.end());
-        std::reverse(lsars_tmp.begin(), lsars_tmp.end());
+        double minMaxAdj = hiA;
+        double minMaxAbs = 0.0;
+        {
+            double hiZ = maxAbsZ + 1e-9;
+            double loZ = 0.0;
+            for ( int it=0; it<34; it++ ) {
+                double mid = 0.5 * (loZ + hiZ);
+                if ( runReach(minMaxAdj + 1e-6, mid, lineCap, NULL, NULL, NULL) )
+                    hiZ = mid;
+                else
+                    loZ = mid;
+            }
+            minMaxAbs = hiZ;
+        }
+
+        auto pathScore = [&](const std::vector<int> & path,
+                             double & maxadj, double & win3, double & drift,
+                             double & maxabs, double & tailpen, double & arms,
+                             double & rms, double & outside,
+                             int & hyphens, int & maxhyphrun) {
+            std::vector<double> zs;
+            hyphens = 0; maxhyphrun = 0;
+            int run = 0;
+            for ( size_t i=0; i<path.size(); i++ ) {
+                const KPEdge & e = edges[path[i]];
+                if ( e.hyphenated ) { hyphens++; run++; maxhyphrun = std::max(maxhyphrun, run); }
+                else run = 0;
+                if ( !e.ragged ) zs.push_back(e.z);
+            }
+            maxadj = win3 = drift = maxabs = arms = rms = outside = 0.0;
+            tailpen = 0.0;
+            const KPEdge & last = edges[path.back()];
+            if ( last.ragged ) {
+                int pref = last.target_width * m_pbuffer->justify_last_line_min_percent / 100;
+                if ( pref > 0 && last.natural_width < pref )
+                    tailpen = (double)(pref - last.natural_width) / pref;
+            }
+            if ( zs.empty() ) return;
+            double sum_z2 = 0.0;
+            for ( size_t i=0; i<zs.size(); i++ ) {
+                maxabs = std::max(maxabs, std::fabs(zs[i]));
+                sum_z2 += zs[i] * zs[i];
+                if ( std::fabs(zs[i]) > 0.22314355 ) outside += 1.0;
+            }
+            rms = std::sqrt(sum_z2 / zs.size());
+            outside /= zs.size();
+            double sum_sq = 0.0;
+            for ( size_t i=1; i<zs.size(); i++ ) {
+                double d = std::fabs(zs[i] - zs[i-1]);
+                maxadj = std::max(maxadj, d);
+                sum_sq += d * d;
+            }
+            if ( zs.size() > 1 )
+                arms = std::sqrt(sum_sq / (zs.size() - 1));
+            if ( zs.size() >= 2 ) {
+                int third = std::max(1, (int)zs.size() / 3);
+                double a = 0, b = 0;
+                for ( int i=0; i<third; i++ ) {
+                    a += zs[i];
+                    b += zs[(int)zs.size() - third + i];
+                }
+                drift = std::fabs(b - a) / third;
+            }
+            if ( zs.size() >= 3 ) {
+                double lo = 1e9, hi = -1e9;
+                for ( size_t i=0; i+2<zs.size(); i++ ) {
+                    double mn = (zs[i] + zs[i+1] + zs[i+2]) / 3.0;
+                    lo = std::min(lo, mn);
+                    hi = std::max(hi, mn);
+                }
+                win3 = hi - lo;
+            }
+        };
+        std::vector<std::vector<int> > candidatesPaths;
+        std::vector<int> pSmoothMinimax, pMinMaxAbs, pMinMaxAbsOnly;
+        candidatesPaths.push_back(pSmoothInf);
+        if ( smoothDP(minMaxAdj + 1e-5, pSmoothMinimax, NULL) &&
+                (int)pSmoothMinimax.size() <= lineCap )
+            candidatesPaths.push_back(pSmoothMinimax);
+        {
+            std::vector<int> p;
+            int fid = -1;
+            if ( runReach(minMaxAdj + 1e-5, minMaxAbs + 1e-7, lineCap, &p, NULL, &fid) ) {
+                pMinMaxAbs = pathFromPred(p, fid);
+                if ( (int)pMinMaxAbs.size() <= lineCap )
+                    candidatesPaths.push_back(pMinMaxAbs);
+            }
+        }
+        {
+            double hiZ = maxAbsZ + 1e-9, loZ = 0.0;
+            for ( int it=0; it<34; it++ ) {
+                double mid = 0.5 * (loZ + hiZ);
+                if ( runReach(1e9, mid, lineCap, NULL, NULL, NULL) )
+                    hiZ = mid;
+                else
+                    loZ = mid;
+            }
+            std::vector<int> p;
+            int fid = -1;
+            if ( runReach(1e9, hiZ + 1e-7, lineCap, &p, NULL, &fid) ) {
+                pMinMaxAbsOnly = pathFromPred(p, fid);
+                if ( (int)pMinMaxAbsOnly.size() <= lineCap )
+                    candidatesPaths.push_back(pMinMaxAbsOnly);
+            }
+        }
+        if ( candidatesPaths.empty() )
+            return false;
+        double baseMa,baseW3,baseDr,baseX,baseTail,baseArms,baseRms,baseOut;
+        int baseHyph=0,baseRun=0;
+        pathScore(pSmoothInf,baseMa,baseW3,baseDr,baseX,baseTail,baseArms,baseRms,baseOut,baseHyph,baseRun);
+        auto passesGuard = [&](const std::vector<int> & p) {
+            double ma,w3,dr,x,tail,arms,rms,out; int hy,run;
+            pathScore(p,ma,w3,dr,x,tail,arms,rms,out,hy,run);
+            return ma <= baseMa + 1e-4 &&
+                   rms <= baseRms + 0.020 &&
+                   out <= baseOut + 0.020 &&
+                   dr <= baseDr + 0.050 &&
+                   w3 <= baseW3 + 0.050 &&
+                   x <= baseX + 0.020 &&
+                   tail <= baseTail + 0.020 &&
+                   arms <= baseArms + 0.060 &&
+                   hy <= baseHyph + 2;
+        };
+        std::vector<int> chosen = pSmoothInf;
+        for ( size_t i=1; i<candidatesPaths.size(); i++ ) {
+            if ( !passesGuard(candidatesPaths[i]) )
+                continue;
+            double a1,a2,a3,a4,a5,a6,a7,a8; int ah,ar;
+            double b1,b2,b3,b4,b5,b6,b7,b8; int bh,br;
+            pathScore(candidatesPaths[i],a1,a2,a3,a4,a5,a6,a7,a8,ah,ar);
+            pathScore(chosen,b1,b2,b3,b4,b5,b6,b7,b8,bh,br);
+            bool better = false;
+            if ( std::fabs(a1-b1) > 1e-6 ) better = a1 < b1;
+            else if ( std::fabs(a3-b3) > 1e-6 ) better = a3 < b3;
+            else if ( std::fabs(a2-b2) > 1e-6 ) better = a2 < b2;
+            else if ( std::fabs(a4-b4) > 1e-6 ) better = a4 < b4;
+            else if ( std::fabs(a5-b5) > 1e-6 ) better = a5 < b5;
+            else if ( std::fabs(a6-b6) > 1e-6 ) better = a6 < b6;
+            else if ( ah != bh ) better = ah < bh;
+            if ( better ) chosen = candidatesPaths[i];
+        }
+        result.clear();
+        std::vector<int> zs_out;
+        zs_out.reserve(chosen.size());
+        for ( size_t i=0; i<chosen.size(); i++ ) {
+            const KPEdge & e = edges[chosen[i]];
+            result.push_back(OptimalLineBreak(e.pos, e.hyphenated));
+            zs_out.push_back(e.ragged ? 0 : e.z_milli);
+        }
+        if ( result_cost )
+            *result_cost = costSmoothInf;
         if ( result_lsars )
-            *result_lsars = lsars_tmp;
+            *result_lsars = zs_out;
+        if ( result_tail_milli ) {
+            const KPEdge & last = edges[chosen.back()];
+            *result_tail_milli = last.tail_milli;
+        }
         return !result.empty() && result.back().pos == m_length-1;
     }
 
@@ -6475,8 +6568,9 @@ public:
                                  double & max_adj, double & win3,
                                  double & drift, double & max_abs,
                                  double & arms) {
+        // Values are symmetric log-space-ratio milli units; ragged final 0 is excluded.
         int m = (int)lsars.size();
-        if ( m > 1 ) m--; // exclude ragged final line
+        if ( m > 1 ) m--;
         max_adj = win3 = drift = max_abs = arms = 0.0;
         if ( m <= 0 ) return;
         std::vector<double> v(m);
@@ -6507,16 +6601,23 @@ public:
         }
     }
 
-    static bool pathScoreBetter(const std::vector<int> & a,
-                                const std::vector<int> & b) {
+    static bool pathScoreBetter(const std::vector<int> & a, int a_tail,
+                                const std::vector<int> & b, int b_tail,
+                                int last_min_percent) {
         double a_ma,a_w,a_d,a_x,a_ar,b_ma,b_w,b_d,b_x,b_ar;
         computePathScore(a,a_ma,a_w,a_d,a_x,a_ar);
         computePathScore(b,b_ma,b_w,b_d,b_x,b_ar);
-        // Lexicographic: max adjacent jump, window range, drift, max abs, ARMS.
-        if ( std::fabs(a_ma-b_ma) > 1e-6 ) return a_ma < b_ma;
-        if ( std::fabs(a_w-b_w) > 1e-6 ) return a_w < b_w;
-        if ( std::fabs(a_d-b_d) > 1e-6 ) return a_d < b_d;
-        if ( std::fabs(a_x-b_x) > 1e-6 ) return a_x < b_x;
+        int pref = std::max(1, last_min_percent * 10);
+        double a_tail_pen = a_tail < pref ? (double)(pref - a_tail) / pref : 0.0;
+        double b_tail_pen = b_tail < pref ? (double)(pref - b_tail) / pref : 0.0;
+        const double eps = 1e-6;
+        // Symmetric minimax-first lexicographic order with window/drift/runt
+        // and ARMS ties; no separate heuristic weight-profile reruns needed.
+        if ( std::fabs(a_ma-b_ma) > eps ) return a_ma < b_ma;
+        if ( std::fabs(a_w-b_w) > eps ) return a_w < b_w;
+        if ( std::fabs(a_d-b_d) > eps ) return a_d < b_d;
+        if ( std::fabs(a_x-b_x) > eps ) return a_x < b_x;
+        if ( std::fabs(a_tail_pen-b_tail_pen) > eps ) return a_tail_pen < b_tail_pen;
         return a_ar < b_ar;
     }
 
@@ -6532,10 +6633,11 @@ public:
         long long unhyphenated_cost = 0;
         long long hyphenated_cost = 0;
         std::vector<int> unhyphenated_lsars, hyphenated_lsars, best_lsars;
+        int unhyphenated_tail = 1000, hyphenated_tail = 1000, best_tail = 1000;
         bool have_unhyphenated = buildOptimalBreaks(para,
                 unhyphenated_breaks, false,
                 m_pbuffer->justify_pretolerance, false, false, NULL,
-                &unhyphenated_cost, 0, &unhyphenated_lsars);
+                &unhyphenated_cost, 0, &unhyphenated_lsars, &unhyphenated_tail);
 
         // A merely acceptable unhyphenated solution must not prevent a calmer
         // discretionary-hyphen sequence from being considered. Build both
@@ -6548,54 +6650,37 @@ public:
         bool have_hyphenated = buildOptimalBreaks(para,
                 hyphenated_breaks, true,
                 m_pbuffer->justify_tolerance, false, false, &hyphenation,
-                &hyphenated_cost, 0, &hyphenated_lsars);
+                &hyphenated_cost, 0, &hyphenated_lsars, &hyphenated_tail);
         bool chosen_hyph = false, chosen_em = false;
         if ( have_unhyphenated || have_hyphenated ) {
-            if ( have_hyphenated && (!have_unhyphenated ||
-                    hyphenated_cost < unhyphenated_cost) ) {
+            bool take_hyph = have_hyphenated &&
+                    (!have_unhyphenated ||
+                     pathScoreBetter(hyphenated_lsars, hyphenated_tail,
+                                     unhyphenated_lsars, unhyphenated_tail,
+                                     m_pbuffer->justify_last_line_min_percent));
+            if ( take_hyph ) {
                 breaks.swap(hyphenated_breaks);
                 best_lsars = hyphenated_lsars;
+                best_tail = hyphenated_tail;
                 chosen_hyph = true;
             }
             else {
                 breaks.swap(unhyphenated_breaks);
                 best_lsars = unhyphenated_lsars;
+                best_tail = unhyphenated_tail;
             }
         }
         else {
             std::vector<int> em_lsars;
+            int em_tail = 1000;
             if ( !buildOptimalBreaks(para, breaks, true,
                         m_pbuffer->justify_tolerance, true, false,
-                        &hyphenation, NULL, 0, &em_lsars) )
+                        &hyphenation, NULL, 0, &em_lsars, &em_tail) )
                 return false;
             best_lsars = em_lsars;
+            best_tail = em_tail;
             chosen_hyph = true;
             chosen_em = true;
-        }
-        // Best-effort lexicographic minimax candidate: rerun the same feasible
-        // graph with a much steeper deviation/adjacent schedule and keep the
-        // path with lower (maxadj, win3, drift, maxabs, ARMS).
-        {
-            std::vector<OptimalLineBreak> alt_breaks;
-            std::vector<int> alt_lsars;
-            bool have_alt = false;
-            if ( chosen_em )
-                have_alt = buildOptimalBreaks(para, alt_breaks, true,
-                        m_pbuffer->justify_tolerance, true, false,
-                        &hyphenation, NULL, 1, &alt_lsars);
-            else if ( chosen_hyph )
-                have_alt = buildOptimalBreaks(para, alt_breaks, true,
-                        m_pbuffer->justify_tolerance, false, false,
-                        &hyphenation, NULL, 1, &alt_lsars);
-            else
-                have_alt = buildOptimalBreaks(para, alt_breaks, false,
-                        m_pbuffer->justify_pretolerance, false, false,
-                        NULL, NULL, 1, &alt_lsars);
-            if ( have_alt && !best_lsars.empty() &&
-                    pathScoreBetter(alt_lsars, best_lsars) ) {
-                breaks.swap(alt_breaks);
-                best_lsars.swap(alt_lsars);
-            }
         }
 
         int pos = 0;
